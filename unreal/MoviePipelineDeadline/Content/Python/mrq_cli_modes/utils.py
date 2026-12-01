@@ -19,6 +19,11 @@ movie_pipeline_queue = pipeline_subsystem.get_queue()
 
 pipeline_executor = None
 
+# Batch name and job preset for jobs that are plain MoviePipelineExecutorJobs,
+# keyed by the job's path name. Queue assets made before the project used the
+# Deadline executor job hold such jobs, which have nowhere to store them.
+remote_job_settings = {}
+
 
 def get_executor_instance(is_remote):
     """
@@ -216,12 +221,17 @@ def setup_remote_render_jobs(batch_name, job_preset, render_jobs):
                 jobs="\n".join(unset_job_properties))
         )
 
+    preset = get_asset_data(job_preset, "DeadlineJobPreset").get_asset() if job_preset else None
     for render_job in render_jobs:
-        render_job.batch_name = batch_name
-        render_job.job_preset = get_asset_data(
-            job_preset,
-            "DeadlineJobPreset"
-        ).get_asset()
+        if hasattr(render_job, "batch_name"):
+            render_job.batch_name = batch_name
+            render_job.job_preset = preset
+        else:
+            unreal.log_warning(
+                f"`{render_job.job_name}` is not a Deadline job, it is submitted "
+                f"with the batch name and job preset of the command line."
+            )
+            remote_job_settings[render_job.get_path_name()] = (batch_name, preset)
 
 
 def set_job_state(job, enable=False):
@@ -261,10 +271,25 @@ def update_render_output(job, output_dir=None, output_filename=None):
     """
     Updates that output directory and filename on a render job
 
+    Jobs using a Movie Render Graph get them in the graph, see
+    update_graph_output.
+
     :param job: MRQ job
     :param str output_dir: Output directory for renders
     :param str output_filename: Output filename
     """
+    if output_dir:
+        unreal.log_warning(
+            f"Overriding output directory! New output directory is `{output_dir}`."
+        )
+    if output_filename:
+        unreal.log_warning(
+            f"Overriding filename format! New format is `{output_filename}`."
+        )
+
+    if job.is_using_graph_configuration():
+        update_graph_output(job.get_graph_preset(), output_dir, output_filename)
+        return
 
     # Get the job output settings
     output_setting = job.get_configuration().find_setting_by_class(
@@ -277,17 +302,79 @@ def update_render_output(job, output_dir=None, output_filename=None):
             "path",
             output_dir
         )
-        unreal.log_warning(
-            f"Overriding output directory! New output directory is `{output_dir}`."
-        )
         output_setting.output_directory = new_output_dir
 
     if output_filename:
-        unreal.log_warning(
-            "Overriding filename format! New format is `{output_filename}`."
-        )
-
         output_setting.file_name_format = output_filename
+
+
+# Global Output Settings nodes added by update_graph_output, by graph path
+_graph_output_nodes = {}
+
+
+def update_graph_output(graph, output_dir=None, output_filename=None):
+    """
+    Overrides the output directory and filename format of a Movie Render Graph
+
+    The graph is changed in memory only, it is never saved. The output
+    directory goes on a Global Output Settings node in front of the graph's
+    output, which wins over the graph's own. The filename format is set on
+    every file output node of the graph and its subgraphs, as the graph has
+    no single setting for it.
+
+    :param graph: unreal.MovieGraphConfig of the job
+    :param str output_dir: Output directory for renders
+    :param str output_filename: Output filename format
+    """
+    if output_dir:
+        # Reuse the node added for an earlier task of this job, unless the
+        # graph was reloaded or the node removed since
+        node = _graph_output_nodes.get(graph.get_path_name())
+        if not (
+            node
+            and unreal.SystemLibrary.is_valid(node)
+            and node in graph.get_nodes_for_branch(unreal.MovieGraphGlobalOutputSettingNode, "Globals", False)
+        ):
+            node = graph.insert_before(
+                graph.get_output_node(), unreal.MovieGraphGlobalOutputSettingNode, "Globals"
+            )
+            if not node:
+                raise RuntimeError(f"Could not add the output directory to the render graph `{graph.get_name()}`.")
+            _graph_output_nodes[graph.get_path_name()] = node
+        directory = unreal.DirectoryPath()
+        directory.set_editor_property("path", output_dir)
+        node.set_editor_property("override_output_directory", True)
+        node.set_editor_property("output_directory", directory)
+
+    if output_filename:
+        for node in _graph_file_output_nodes(graph, set()):
+            node.set_editor_property("override_file_name_format", True)
+            node.set_editor_property("file_name_format", output_filename)
+
+
+def _graph_file_output_nodes(graph, visited):
+    """
+    Returns the file output nodes of a graph and its subgraphs
+
+    :param graph: unreal.MovieGraphConfig
+    :param set visited: Paths of the graphs already searched
+    :return: list of unreal.MovieGraphFileOutputNode
+    """
+    if not graph or graph.get_path_name() in visited:
+        return []
+    visited.add(graph.get_path_name())
+    nodes = []
+    branches = {"Globals"} | {output.get_member_name() for output in graph.get_outputs()}
+    for branch in branches:
+        for node in graph.get_nodes_for_branch(unreal.MovieGraphFileOutputNode, branch, False):
+            if node not in nodes:
+                nodes.append(node)
+        for subgraph in graph.get_nodes_for_branch(unreal.MovieGraphSubgraphNode, branch, False):
+            nodes.extend(
+                node for node in _graph_file_output_nodes(subgraph.get_subgraph_asset(), visited)
+                if node not in nodes
+            )
+    return nodes
 
 
 def update_queue(

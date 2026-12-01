@@ -16,14 +16,6 @@ Index=0
 Default=True
 Description=Not configurable
 
-[Executable]
-Type=String
-Label=Executable to test job submission
-Category=Options
-Index=1
-Default=C:\Windows\System32\cmd.exe
-Description=Unreal Executable to process the job
-
 [RPCWaitTime]
 Type=Integer
 Label=RPC Process Wait time
@@ -31,6 +23,14 @@ Category=Options
 Index=2
 Default=300
 Description=The amount of seconds the RPC process should wait for a connection from Unreal
+
+[RenderOffscreen]
+Type=boolean
+Label=Render offscreen
+Category=Options
+Index=3
+Default=True
+Description=Start Unreal with -RenderOffscreen, so it renders without opening a window. Workers without a display, or running as a service, need it. Turn it off to see Unreal's window while it renders.
 
 [PerforceExecutable]
 Type=String
@@ -86,4 +86,4 @@ Label=Local folder for Saved and Intermediate
 Category=Perforce
 Index=6
 Default=~/DeadlineUnreal/{worker}
-Description=When rendering from the shared copy, Unreal writes Saved and Intermediate here (-UserDir) instead of into the shared project. {worker} is the worker name.
+Description=When rendering from the shared copy, Unreal writes Saved and Intermediate here (-UserDir) instead of into the shared project. {worker} is the worker name and {source} the stream or depot path.
