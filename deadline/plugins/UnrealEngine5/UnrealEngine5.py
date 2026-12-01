@@ -2,6 +2,7 @@
 #  Copyright Epic Games, Inc. All Rights Reserved
 
 import os
+import re
 import time
 import sys
 from datetime import datetime
@@ -16,6 +17,7 @@ from DeadlineRPC import (
     DeadlineRPCServerThread,
     BaseDeadlineRPCJobManager
 )
+import perforce_sync
 
 
 def add_render_offscreen(arguments):
@@ -31,6 +33,47 @@ def add_render_offscreen(arguments):
     if sys.platform.startswith("linux") and "-renderoffscreen" not in arguments.lower():
         return f"{arguments} -RenderOffscreen"
     return arguments
+
+
+def add_user_dir(arguments, user_dir):
+    """
+    Makes Unreal write Saved, Intermediate and its virtual texture cache to
+    another folder, instead of into the project
+
+    :param str arguments: Unreal command line arguments
+    :param str user_dir: Folder to write to, or empty
+    :return: Arguments to start Unreal with
+    """
+    if not user_dir or "-userdir=" in arguments.lower():
+        return arguments
+    user_dir = user_dir.replace("\\", "/").rstrip("/")
+    return (
+        f'{arguments} -UserDir="{user_dir}" '
+        f'"-ini:Engine:[VirtualTextureChunkDDCCache]:Path={user_dir}/DerivedDataCache/VT"'
+    )
+
+
+def native_executable(executable):
+    """
+    Points an Unreal executable at the binaries for the worker's platform
+
+    Jobs from Windows artists name Win64 binaries, which a Linux worker can't
+    run, and the other way around. Executables that exist are left as they
+    are, so a job that names the worker's own binaries keeps them.
+
+    :param str executable: Unreal executable from the job
+    :return: Executable to start
+    """
+    if os.path.exists(executable):
+        return executable
+    executable = executable.replace("\\", "/")
+    if sys.platform.startswith("linux"):
+        candidate = re.sub(r"(?i)/Binaries/Win64/(.+?)(\.exe)?$", r"/Binaries/Linux/\1", executable)
+    elif sys.platform == "win32":
+        candidate = re.sub(r"/Binaries/Linux/(.+?)$", r"/Binaries/Win64/\1.exe", executable)
+    else:
+        return executable
+    return candidate if os.path.exists(candidate) else executable
 
 
 def GetDeadlinePlugin():
@@ -84,6 +127,9 @@ class UnrealEnginePlugin(DeadlinePlugin):
         # Keep track of when Job Ended has been called
         self._job_ended = False
 
+        # The Perforce workspace synced for the current job, if any
+        self._perforce_workspace = None
+
         # set the plugin to commandline mode by default. This will launch the
         # editor and wait for the process to exit. There is no communication
         # with the deadline process.
@@ -130,6 +176,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         This is executed when the plugin picks up a job
         """
+        self._sync_perforce()
 
         # Skip if we are in commandline mode
         if self._commandline_mode:
@@ -255,6 +302,8 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Called when the job ends
         """
+        self._revert_perforce()
+
         if self._commandline_mode:
             return
 
@@ -280,6 +329,104 @@ class UnrealEnginePlugin(DeadlinePlugin):
 
         if self._deadline_rpc_manager:
             self._deadline_rpc_manager.shutdown()
+
+    def _sync_perforce(self):
+        """
+        Syncs the worker's Perforce workspace to the job's changelist
+
+        Jobs submitted from a Perforce workspace name the changelist, the
+        stream or depot path and maybe a shelved changelist. The workspace
+        root becomes `ProjectRoot`, so the job's `{ProjectRoot}` paths point
+        into it.
+        """
+        changelist = self.GetPluginInfoEntryWithDefault("PerforceChangelist", "").strip()
+        if not changelist:
+            return
+
+        if self.GetConfigEntryWithDefault("PerforceSharedRoot", "").strip():
+            self._use_shared_copy(changelist)
+            return
+
+        try:
+            self._perforce_workspace = perforce_sync.sync_workspace(
+                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
+                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
+                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
+                name_template=self.GetConfigEntryWithDefault(
+                    "PerforceWorkspaceName", "deadline_{worker}_{source}"
+                ),
+                root_template=self.GetConfigEntryWithDefault(
+                    "PerforceWorkspaceRoot", "~/DeadlinePerforce/{workspace}"
+                ),
+                worker=self.GetSlaveName(),
+                changelist=changelist,
+                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
+                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
+                shelved_changelist=self.GetPluginInfoEntryWithDefault(
+                    "PerforceShelvedChangelist", ""
+                ).strip(),
+                force=StringUtils.ParseBoolean(
+                    self.GetPluginInfoEntryWithDefault("PerforceForceSync", "false")
+                ),
+                log=self.LogInfo,
+            )
+        except Exception as err:
+            self.FailRender(f"Could not sync the Perforce workspace: {err}")
+            return
+
+        self.SetProcessEnvironmentVariable("ProjectRoot", self._perforce_workspace.root)
+        self.LogInfo(f"Synced `{self._perforce_workspace.root}` to changelist {changelist}")
+
+    def _use_shared_copy(self, changelist):
+        """
+        Uses a shared copy of the project instead of a workspace of our own
+
+        Something else keeps the shared copy synced. Unreal writes Saved and
+        Intermediate to a local folder per worker, because many workers render
+        from the shared copy at the same time.
+
+        :param str changelist: Changelist the job was submitted from
+        """
+        try:
+            root = perforce_sync.use_shared_copy(
+                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
+                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
+                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
+                root_template=self.GetConfigEntryWithDefault("PerforceSharedRoot", ""),
+                workspace_template=self.GetConfigEntryWithDefault("PerforceSharedWorkspace", ""),
+                worker=self.GetSlaveName(),
+                changelist=changelist,
+                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
+                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
+                shelved_changelist=self.GetPluginInfoEntryWithDefault(
+                    "PerforceShelvedChangelist", ""
+                ).strip(),
+                log=self.LogInfo,
+            )
+        except Exception as err:
+            self.FailRender(f"Could not use the shared copy of the project: {err}")
+            return
+
+        user_dir = os.path.expanduser(
+            self.GetConfigEntryWithDefault(
+                "PerforceSharedUserDir", "~/DeadlineUnreal/{worker}"
+            ).format(worker=perforce_sync.safe_name(self.GetSlaveName()))
+        )
+        self.SetProcessEnvironmentVariable("ProjectRoot", root)
+        self.SetProcessEnvironmentVariable("UnrealUserDir", user_dir)
+        self.LogInfo(f"Using the shared copy `{root}` at changelist {changelist}")
+
+    def _revert_perforce(self):
+        """
+        Reverts files the job unshelved, so the next job starts clean
+        """
+        if not self._perforce_workspace:
+            return
+        try:
+            self._perforce_workspace.revert()
+        except Exception as err:
+            self.LogWarning(f"Could not revert the Perforce workspace: {err}")
+        self._perforce_workspace = None
 
     def _handle_stdout(self):
         """
@@ -501,7 +648,9 @@ class UnrealEngineManagedProcess(ManagedProcess):
         # Resolve any path mappings required
         executable = RepositoryUtils.CheckPathMapping(executable)
 
-        project_root = self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
+            "ProjectRoot"
+        ) or self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
 
         # If a project root is specified in the environment, it is assumed a
         # previous process resolves the root location of the executable and
@@ -509,6 +658,8 @@ class UnrealEngineManagedProcess(ManagedProcess):
         if project_root:
             # Resolve any `{ProjectRoot}` tokens present in the executable path
             executable = executable.format(ProjectRoot=project_root)
+
+        executable = native_executable(executable)
 
         # Make sure the executable exists
         if not FileUtils.FileExists(executable):
@@ -538,7 +689,9 @@ class UnrealEngineManagedProcess(ManagedProcess):
         uproject = RepositoryUtils.CheckPathMapping(uproject)
 
         # Get the project root path
-        project_root = self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
+            "ProjectRoot"
+        ) or self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -585,7 +738,10 @@ class UnrealEngineManagedProcess(ManagedProcess):
             "-allowstdoutlogverbosity",
         ]
 
-        arguments = add_render_offscreen(" ".join(job_command_args))
+        arguments = add_user_dir(
+            add_render_offscreen(" ".join(job_command_args)),
+            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
+        )
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
 
         return arguments
@@ -716,6 +872,8 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         if project_root:
             executable = executable.format(ProjectRoot=project_root)
 
+        executable = native_executable(executable)
+
         if not FileUtils.FileExists(executable):
             self._deadline_plugin.FailRender(
                 "{executable} could not be found".format(executable=executable)
@@ -814,7 +972,10 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
             ]
         )
 
-        startup_args = add_render_offscreen(startup_args)
+        startup_args = add_user_dir(
+            add_render_offscreen(startup_args),
+            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
+        )
 
         self._deadline_plugin.LogInfo(
             "Render Arguments: {args}".format(args=startup_args)
