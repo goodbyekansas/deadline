@@ -13,6 +13,7 @@ import unreal
 from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
 from deadline_utils import get_deadline_info_from_preset
+import perforce_job
 
 
 @unreal.uclass()
@@ -159,6 +160,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         deadline_service = get_global_deadline_service_instance()
 
+        try:
+            perforce, shelved_changelist = self._get_perforce_state()
+        except Exception as err:
+            message = f"Could not shelve the opened files in Perforce: {err}"
+            unreal.log_error(message)
+            unreal.EditorDialog.show_message("Submission Result", message, unreal.AppMsgType.OK)
+            self.on_executor_finished_impl()
+            return
+        if perforce is False:
+            self.on_executor_finished_impl()
+            return
+
         for job in self.pipeline_queue.get_jobs():
 
             unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
@@ -169,7 +182,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 deadline_job = DeadlineJob(project_job_info, project_plugin_info)
 
                 deadline_job_id = self.submit_job(
-                    job, deadline_job, command_args, deadline_service
+                    job, deadline_job, command_args, deadline_service,
+                    perforce=perforce, shelved_changelist=shelved_changelist,
                 )
 
             except Exception as err:
@@ -238,13 +252,53 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # type or parameter types.
         return False
 
-    def submit_job(self, job, deadline_job, command_args, deadline_service):
+    def _get_perforce_state(self):
+        """
+        Gets the editor's Perforce workspace and asks about opened files
+
+        Workers sync to the changelist the editor has, so files that are open
+        but not submitted are missing on the farm unless they are shelved.
+
+        :return: (PerforceState or None, shelved changelist), or (False, "")
+            when the user cancels
+        """
+        perforce = perforce_job.get_perforce_state()
+        if not perforce or not perforce.opened_files:
+            return perforce, ""
+
+        names = [opened["depotFile"] for opened in perforce.opened_files]
+        listed = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
+        answer = unreal.EditorDialog.show_message(
+            "Files not submitted to Perforce",
+            f"{len(names)} files are open in Perforce but not submitted. The farm "
+            f"renders changelist {perforce.changelist}, which doesn't have these "
+            f"changes:\n\n{listed}\n\nShelve the files so the farm renders them "
+            f"too? Your files stay open as they are.",
+            unreal.AppMsgType.YES_NO_CANCEL,
+            unreal.AppReturnType.NO,
+        )
+        if answer == unreal.AppReturnType.CANCEL:
+            return False, ""
+        if answer != unreal.AppReturnType.YES:
+            unreal.log_warning(f"Submitting without {len(names)} files that are open in Perforce.")
+            return perforce, ""
+
+        shelved_changelist = perforce.shelve_opened_files(
+            f"Shelved for a Deadline render of changelist {perforce.changelist}"
+        )
+        unreal.log(f"Shelved {len(names)} open files in changelist {shelved_changelist}")
+        return perforce, shelved_changelist
+
+    def submit_job(self, job, deadline_job, command_args, deadline_service,
+                   perforce=None, shelved_changelist=""):
         """
         Submit a new Job to Deadline
         :param job: Queued job to submit
         :param deadline_job: Deadline job object
         :param list[str] command_args: Commandline arguments to configure for the Deadline Job
         :param deadline_service: An instance of the deadline service object
+        :param perforce: The editor's Perforce workspace, or None
+        :param str shelved_changelist: Shelved changelist for the workers
         :returns: Deadline Job ID
         :rtype: str
         """
@@ -274,6 +328,10 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 plugin_info[key] = default_plugin_info.get(key, "")
             if not plugin_info[key]:
                 raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
+
+        # Workers sync their own workspace to the editor's changelist
+        if perforce:
+            plugin_info.update(perforce.plugin_info(plugin_info, shelved_changelist))
 
         # Update the job info with overrides from the UI
         if job.batch_name:

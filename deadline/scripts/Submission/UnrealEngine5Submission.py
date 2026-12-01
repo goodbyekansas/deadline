@@ -2,7 +2,6 @@
 #  Copyright Epic Games, Inc. All Rights Reserved
 import os
 import sys
-import json
 from System.IO import Path
 
 from Deadline.Scripting import RepositoryUtils, ClientUtils, FrameUtils
@@ -22,8 +21,14 @@ if path not in sys.path:
     print("Adding `{path}` to python path".format(path=path))
     sys.path.insert(0, path)
 
+# The Perforce helpers live next to the plugin
+plugin_path = os.path.join(RepositoryUtils.GetPluginsDirectory(), "UnrealEngine5")
+if plugin_path not in sys.path:
+    sys.path.insert(0, plugin_path)
+
 # Deferred import to prevent script from breaking every job
 import submit_deadline_job
+import perforce_sync
 
 def __main__(*args):
     global SCRIPT_DIALOG
@@ -294,74 +299,66 @@ def __main__(*args):
         "PerforceBox",
         "CheckBoxControl",
         False,
-        "Perforce",
+        "Sync Perforce",
         1,
         0,
-        "Sync Perforce",
+        "Workers sync a workspace of their own to the changelist before "
+        "Unreal starts. Use {ProjectRoot} in the executable to run an engine "
+        "from the workspace.",
     )
-    # Comment out to enable perforce
-    SCRIPT_DIALOG.SetEnabled("PerforceBox", False)
-
     perforce_box.ValueModified.connect(_enable_perforce)
 
     SCRIPT_DIALOG.AddControlToGrid(
-        "StreamLabel",
-        "LabelControl",
-        "Project Stream",
-        2,
-        0,
-        "Perforce stream for the workspace",
-        False,
+        "ServerLabel", "LabelControl", "Server", 2, 0,
+        "Perforce server (P4PORT), e.g. ssl:perforce:1666", False,
     )
-    SCRIPT_DIALOG.AddControlToGrid("StreamBox", "TextControl", "", 2, 1)
-
+    SCRIPT_DIALOG.AddControlToGrid("ServerBox", "TextControl", "", 2, 1)
     SCRIPT_DIALOG.AddControlToGrid(
-        "ProjectLabel",
-        "LabelControl",
-        "Project File",
-        3,
-        0,
-        "Unreal project file name e.g MyProject.uproject",
-        False,
+        "StreamLabel", "LabelControl", "Stream", 3, 0,
+        "Stream to sync, e.g. //Project/main", False,
     )
-    SCRIPT_DIALOG.AddControlToGrid("ProjectBox", "TextControl", "", 3, 1)
+    SCRIPT_DIALOG.AddControlToGrid("StreamBox", "TextControl", "", 3, 1)
     SCRIPT_DIALOG.AddControlToGrid(
-        "ChangelistLabel",
-        "LabelControl",
-        "Changelist",
-        4,
-        0,
-        "Changelist to Sync Workspace",
+        "DepotPathLabel", "LabelControl", "Depot Path", 4, 0,
+        "Depot path to sync when the project is not in a stream, e.g. //depot/project",
         False,
     )
-    SCRIPT_DIALOG.AddControlToGrid("ChangelistBox", "TextControl", "", 4, 1)
+    SCRIPT_DIALOG.AddControlToGrid("DepotPathBox", "TextControl", "", 4, 1)
+    SCRIPT_DIALOG.AddControlToGrid(
+        "ProjectLabel", "LabelControl", "Project File", 5, 0,
+        "Project file inside the stream or depot path, e.g. MyProject/MyProject.uproject",
+        False,
+    )
+    SCRIPT_DIALOG.AddControlToGrid("ProjectBox", "TextControl", "", 5, 1)
+    SCRIPT_DIALOG.AddControlToGrid(
+        "ChangelistLabel", "LabelControl", "Changelist", 6, 0,
+        "Submitted changelist to sync to", False,
+    )
+    SCRIPT_DIALOG.AddControlToGrid("ChangelistBox", "TextControl", "", 6, 1)
     sync_latest_box = SCRIPT_DIALOG.AddSelectionControlToGrid(
         "SyncLatestBox",
         "CheckBoxControl",
         False,
         "Latest",
-        4,
+        6,
         2,
-        "Sync Workspace to Latest Changelist",
+        "Sync to the latest submitted changelist. It is looked up when you "
+        "submit, so every task renders the same files.",
     )
     sync_latest_box.ValueModified.connect(_sync_latest)
+    SCRIPT_DIALOG.AddControlToGrid(
+        "ShelvedLabel", "LabelControl", "Shelved Changelist", 7, 0,
+        "Optional shelved changelist that workers unshelve after syncing", False,
+    )
+    SCRIPT_DIALOG.AddControlToGrid("ShelvedBox", "TextControl", "", 7, 1)
     SCRIPT_DIALOG.AddSelectionControlToGrid(
         "ForceFullSyncBox",
         "CheckBoxControl",
         False,
         "Force Full Sync",
-        5,
+        8,
         0,
-        "Force Sync Workspace",
-    )
-    SCRIPT_DIALOG.AddSelectionControlToGrid(
-        "BuildLocalBox",
-        "CheckBoxControl",
-        True,
-        "Build Local",
-        6,
-        0,
-        "Build Local",
+        "Sync every file again (p4 sync -f), to repair a broken workspace on the workers",
     )
     SCRIPT_DIALOG.EndGrid()
     SCRIPT_DIALOG.EndTabPage()
@@ -390,7 +387,9 @@ def __main__(*args):
         "IsBlacklistBox",
         "MachineListBox",
         "LimitGroupBox",
+        "ServerBox",
         "StreamBox",
+        "DepotPathBox",
         "ProjectBox",
         "ArgsBox",
         "ExecutableBox",
@@ -398,7 +397,6 @@ def __main__(*args):
         "ChangelistBox",
         "SyncLatestBox",
         "ForceFullSyncBox",
-        "BuildLocalBox"
     )
     SCRIPT_DIALOG.LoadSettings(GetSettingsFilename(), SETTINGS)
     SCRIPT_DIALOG.EnabledStickySaving(SETTINGS, GetSettingsFilename())
@@ -420,10 +418,7 @@ def _sync_latest(*args):
     """Enable or disable Changelist box"""
     global SCRIPT_DIALOG
 
-    sync_latest = bool(SCRIPT_DIALOG.GetValue("SyncLatestBox"))
-
-    # Reverse the check state
-    SCRIPT_DIALOG.SetEnabled("ChangelistBox", bool(not sync_latest))
+    _enable_perforce()
 
 
 def _enable_perforce(*args):
@@ -432,12 +427,48 @@ def _enable_perforce(*args):
 
     perforce = bool(SCRIPT_DIALOG.GetValue("PerforceBox")) 
 
-    SCRIPT_DIALOG.SetEnabled("StreamBox", perforce)
-    SCRIPT_DIALOG.SetEnabled("ProjectBox", perforce)
-    SCRIPT_DIALOG.SetEnabled("ChangelistBox", perforce)
-    SCRIPT_DIALOG.SetEnabled("SyncLatestBox", perforce)
-    SCRIPT_DIALOG.SetEnabled("ForceFullSyncBox", perforce)
-    SCRIPT_DIALOG.SetEnabled("BuildLocalBox", perforce)
+    for control in ("ServerBox", "StreamBox", "DepotPathBox", "ProjectBox",
+                    "SyncLatestBox", "ShelvedBox", "ForceFullSyncBox"):
+        SCRIPT_DIALOG.SetEnabled(control, perforce)
+    SCRIPT_DIALOG.SetEnabled(
+        "ChangelistBox", perforce and not bool(SCRIPT_DIALOG.GetValue("SyncLatestBox"))
+    )
+
+
+def _perforce_plugin_info():
+    """
+    Returns the plugin info entries that make workers sync Perforce
+
+    "Latest" is looked up here, so every task of the job syncs the same
+    changelist.
+
+    :return: dict of plugin info entries
+    """
+    server = SCRIPT_DIALOG.GetValue("ServerBox").strip()
+    stream = SCRIPT_DIALOG.GetValue("StreamBox").strip()
+    depot_path = SCRIPT_DIALOG.GetValue("DepotPathBox").strip()
+    if not server or not (stream or depot_path):
+        raise ValueError("Perforce jobs need a server and a stream or depot path.")
+
+    if bool(SCRIPT_DIALOG.GetValue("SyncLatestBox")):
+        changelist = perforce_sync.latest_changelist("p4", server, "", stream or depot_path)
+    else:
+        changelist = SCRIPT_DIALOG.GetValue("ChangelistBox").strip()
+    if not changelist.isdigit():
+        raise ValueError(f"`{changelist}` is not a changelist number.")
+
+    plugin_info = {
+        "PerforcePort": server,
+        "PerforceStream": stream,
+        "PerforceDepotPath": "" if stream else depot_path,
+        "PerforceChangelist": changelist,
+        "PerforceShelvedChangelist": SCRIPT_DIALOG.GetValue("ShelvedBox").strip(),
+        "PerforceForceSync": str(bool(SCRIPT_DIALOG.GetValue("ForceFullSyncBox"))).lower(),
+    }
+    project = SCRIPT_DIALOG.GetValue("ProjectBox").strip().replace("\\", "/").lstrip("/")
+    if project:
+        plugin_info["ProjectFile"] = f"{{ProjectRoot}}/{project}"
+    return plugin_info
 
 
 def submit_button_pressed(*args):
@@ -474,29 +505,6 @@ def submit_button_pressed(*args):
     if bool(SCRIPT_DIALOG.GetValue("SubmitSuspendedBox")):
         job_info.update({"InitialStatus": "Suspended"})
 
-    if bool(SCRIPT_DIALOG.GetValue("PerforceBox")):
-
-        # Create Plugin dictionary
-        workspace = {
-            "PerforceStream": SCRIPT_DIALOG.GetValue("StreamBox"),
-            "ProjectFile": SCRIPT_DIALOG.GetValue("ProjectBox"),
-            "ForceSync": str(SCRIPT_DIALOG.GetValue("ForceFullSyncBox")),
-            "BuildLocal": str(SCRIPT_DIALOG.GetValue("BuildLocalBox")),
-            "Changelist": "latest",
-        }
-        if SCRIPT_DIALOG.GetValue("ChangelistBox"):
-            workspace.update(
-                {"Changelist": SCRIPT_DIALOG.GetValue("ChangelistBox")}
-            )
-
-        job_info.update(
-            {
-                "ExtraInfoKeyValue0": "perforce={workspace}".format(
-                    workspace=json.dumps(workspace)
-                )
-            }
-        )
-
     # Create Plugin dictionary
     plugin_info = {
         "Executable": SCRIPT_DIALOG.GetValue("ExecutableBox"),
@@ -504,6 +512,13 @@ def submit_button_pressed(*args):
         "CommandLineArguments": SCRIPT_DIALOG.GetValue("ArgsBox"),
         "CommandLineMode": "true"
     }
+
+    if bool(SCRIPT_DIALOG.GetValue("PerforceBox")):
+        try:
+            plugin_info.update(_perforce_plugin_info())
+        except Exception as err:
+            SCRIPT_DIALOG.ShowMessageBox(str(err), "Error")
+            return
     print("Submitting job")
     results = submit_deadline_job.submit_job("UnrealEngine5", job_info,plugin_info)
 
