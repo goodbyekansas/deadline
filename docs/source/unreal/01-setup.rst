@@ -6,6 +6,34 @@ Setup
 
 This setup guide demonstrates how to enable and set up the Deadline plugin.
 
+Building the plugins
+--------------------
+
+The plugins are C++ plugins, so the Editor has to compile them unless they come with binaries for its engine build. To spare
+artists a compiler, build them once on one machine with ``unreal/Build-DeadlinePlugins.ps1`` and share the result:
+
+.. code-block:: powershell
+
+    .\Build-DeadlinePlugins.ps1 -EngineRoot D:\UnrealEngine -Output D:\Build\Deadline
+
+#. Run the script on a machine that can build plugins for the platform, with the engine the artists use. Windows binaries need
+   Windows with Visual Studio, Linux binaries Linux with the engine's toolchain. ``-Platforms Win64,Linux`` builds both on Windows
+   when the Linux cross-compile toolchain is installed.
+#. The script builds both plugins in a temporary project and copies them, with their *Binaries* and without *Intermediate*, to the
+   output folder.
+#. Copy the two plugin folders from the output into the engine, for example **Engine/Plugins/Marketplace/Deadline**, or into a
+   project's **Plugins** folder, replacing older copies. When the engine is in source control, submit them there.
+
+Build again after every engine update, because the Editor only loads plugin binaries built for its own engine build. Always build
+from the plugin sources in this repository and then copy the output over the installed copies.
+
+.. note::
+    The Editor compiles the rules of every plugin in **Engine/Plugins/Marketplace** together. When a plugin is in there twice,
+    for example an old copy next to a new one, every plugin build fails with ``error CS0101: The namespace '<global namespace>'
+    already contains a definition for ...``, and builds of plugins that depend on one in there fail with ``Expecting to find a type
+    to be declared in a module rules named ...``. The script checks for this first and lists the duplicate files. Remove the extra
+    copies, also folders that are only renamed backups.
+
 Enabling the Deadline Plugin
 ----------------------------
 

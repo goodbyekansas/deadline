@@ -42,13 +42,15 @@ and enables you to set a project-wide preset library.
 **Default Preset Name**: This is the name of the preset to use from the
 project's default preset library.
 
-We need to update the `Movie Render Queue` project settings to use
-executors defined by the Movie Pipeline Deadline plugin.
+The `Movie Render Queue` project settings need to use the executors defined
+by the Movie Pipeline Deadline plugin. The plugin sets them when the project
+still uses the engine's default executors, so most projects don't need to do
+anything. Projects that set other executors keep them.
 
 .. note::
     Make sure that the **Movie Render Queue** plugin is enabled on the project.
 
-To update the project settings for **Movie Render Queue**:
+To set the project settings for **Movie Render Queue** by hand:
 
 #. From the main menu, select **Edit > Project Settings** to open the project settings browser.
 #. Search for **Movie Render Pipeline** in the search browser.
@@ -58,11 +60,20 @@ To update the project settings for **Movie Render Queue**:
 Submitting a Deadline Job
 -------------------------
 
-To submit a Deadline job, you have two options:
-    - Shot-By-Shot submission
-    - Queue submission
+There are two ways to submit from the editor:
 
-To submit a shot-by-shot based Deadline Job:
+- **Render (Remote)** in the Movie Render Queue window submits one Deadline job
+  per job in the queue, straight from your editor. Use this one unless you have
+  a reason not to.
+- **Deadline > Submit Movie Render Queue Asset** submits a saved queue asset.
+  This first submits a *submission job*. A worker runs it: it opens the project,
+  loads the queue asset and submits the render jobs from there.
+
+Render (Remote) can also be run from a command line on your machine with
+``mrq_cli.py ... --remote``, see :ref:`mrq-cli` below.
+
+Render (Remote)
+~~~~~~~~~~~~~~~
 
 #. Open the Movie Render Queue (MRQ) user interface by selecting **Window > Cinematics > Movie Render Queue** from the main menu.
 #. Add a sequence to the job queue.
@@ -70,16 +81,60 @@ To submit a shot-by-shot based Deadline Job:
 #. Set the preset Library to the Data Asset you created for sequence rendering. If you leave this blank, the default project Preset Library will be used.
 #. Set the preset name you wish to use from the Preset Library. This is a required setting when using the Preset Library.
 #. Optionally, you can override the output location and file name format for the current job.
+#. Click **Render (Remote)**.
 
-To submit a queue based Deadline Job:
+Each job in the queue becomes one Deadline job named after the MRQ job, with one
+task per shot. Workers report each shot's progress back to Deadline, and the
+job's output folder can be opened from the Monitor.
 
+A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
+Jobs then use the editor and project of the user who submits them, so one
+preset works for everyone, whatever their install path.
+
+Submit Movie Render Queue Asset
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+#. Save the queue asset, and submit it and its sequences to wherever the workers
+   read the project from (Perforce or the shared copy). The submission job
+   opens the queue asset on a worker, not in your editor.
 #. Open the Queue Asset submitter by selecting **Deadline > Submit Movie Render Queue Asset** from the main menu.
-#. Set the Batch Name similar to the shot-by-shot workflow.
+#. Set the Batch Name similar to the Render (Remote) workflow.
 #. Set the Preset Library to the Data Asset you created for sequence rendering.
-#. Set the submission and remote preset library name. The *submission preset name* represents the preset that is going to be used by the submitter and the *remote preset name* represents the preset used by the remote process.
+#. Set the submission and remote preset name. The *submission preset* is used
+   for the submission job, the *remote preset* for the render jobs it submits.
 
     .. note::
         For a detailed explanation on these settings, see the `Demo`_ video below.
+
+In the Monitor you first see one job named after the queue asset, or after the
+submission preset's job name. Its command line contains
+``mrq_cli.py queue <queue asset> --remote``: that is expected, since
+``--remote`` makes it submit the render jobs instead of rendering. When it
+finishes, the render jobs appear in the same batch and render like jobs from
+**Render (Remote)**.
+
+This needs more from the farm than Render (Remote):
+
+- The worker that runs the submission job must be able to submit Deadline jobs
+  itself, with the same Deadline Service settings as an artist's editor.
+- The render jobs are submitted by the worker's editor, which has no Perforce
+  connection. They carry no Perforce changelist or shelf, so workers render
+  whatever files their copy of the project has. Submitting from Perforce,
+  below, only applies to Render (Remote).
+
+Submitting from Perforce
+------------------------
+
+When the editor uses Perforce, a Render (Remote) job also names the Perforce
+server, the stream or depot path and the changelist your workspace has synced,
+and the executable and project file are given relative to the workspace.
+Workers render the files of that changelist, see the Perforce section of the
+Deadline plugin's user guide.
+
+Files you have open but not submitted are not in that changelist. The submitter
+lists them and asks whether to shelve them, so the workers render them too.
+Your files stay open in your own changelists. When rendering from a shared copy
+of the project, shelved files are not possible, so submit them first.
 
 Demo
 ----
@@ -134,6 +189,8 @@ Timestamps
 
 API Reference
 -------------
+
+.. _mrq-cli:
 
 CommandLine Interface
 ~~~~~~~~~~~~~~~~~~~~~

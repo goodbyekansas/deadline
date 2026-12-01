@@ -6,7 +6,81 @@ User Guide
 
 This guide discusses the plugin's expectations and how to submit jobs.
 
-The following section outlines the available options for the plugin:
+.. _repository-setup:
+
+Setting up the Deadline repository
+++++++++++++++++++++++++++++++++++
+
+The Deadline side of the plugin is the ``deadline`` folder of this repository. Install it into the Deadline repository like this:
+
+#. Copy ``deadline/plugins/UnrealEngine5`` to ``<repository>/custom/plugins/UnrealEngine5``. A plugin in ``custom/plugins`` is
+   used instead of the built-in plugin with the same name, so this replaces the *UnrealEngine5* plugin that comes with Deadline.
+#. Copy ``deadline/scripts/Submission/UnrealEngine5Submission.py`` to ``<repository>/custom/scripts/Submission/``. It adds the
+   **Unreal Engine** submitter to the Monitor's **Submit** menu.
+#. Optionally, copy ``deadline/scripts/Jobs/GetUnrealMoviePipelineManifest.py`` to ``<repository>/custom/scripts/Jobs/``. It adds
+   a job script that saves the Movie Render Queue manifest of a job, to render it locally when looking into a problem.
+#. Set the plugin's settings in the Monitor: switch on **Tools > Super User Mode**, open **Tools > Configure Plugins** and select
+   **UnrealEngine5**. The settings are listed below. Without Perforce, the defaults work.
+
+Workers load the plugin from the repository when they start a job, so nothing has to be installed on them for the plugin itself.
+To update the plugin, copy the folders again. Jobs that start after that use the new version.
+
+The Unreal side of the plugin, which submits jobs from the editor, is installed into the Unreal project or engine. See the
+Unreal Engine part of this documentation.
+
+Plugin settings
+---------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Setting
+     - Default
+     - Description
+   * - RPC Process Wait time
+     - ``300``
+     - Seconds a worker waits for Unreal to connect before it fails the task.
+   * - p4 executable
+     - ``p4``
+     - The ``p4`` command line client on the workers.
+   * - Perforce user
+     - *empty*
+     - The user workers sync as. Empty uses ``P4USER`` on the worker.
+   * - Workspace name
+     - ``deadline_{worker}_{source}``
+     - Name of each worker's workspace.
+   * - Workspace root
+     - ``~/DeadlinePerforce/{workspace}``
+     - Directory of each worker's workspace.
+   * - Shared copy
+     - *empty*
+     - Directory of a shared copy to render from instead of a workspace on every worker.
+   * - Shared copy workspace
+     - *empty*
+     - Workspace that keeps the shared copy synced.
+   * - Local folder for Saved and Intermediate
+     - ``~/DeadlineUnreal/{worker}``
+     - Where Unreal writes when it renders from the shared copy.
+
+The Perforce settings only matter for jobs that name a Perforce changelist, see `Perforce`_. ``{worker}`` is the worker's name,
+``{source}`` the job's stream or depot path and ``{workspace}`` the workspace name.
+
+Setting up the workers
+----------------------
+
+* Every worker needs Unreal Engine, at the path the jobs name in **Executable**, or in the Perforce workspace or shared copy when
+  the engine is kept in Perforce. Deadline path mappings apply to the executable and project file.
+* For Perforce jobs, every worker needs the ``p4`` command line client and a valid login for the Perforce user, see `Perforce`_.
+  Workers that sync their own workspace need room for the whole stream on the drive of **Workspace root**.
+* Linux workers don't need a display. They render offscreen, see `Platforms`_.
+
+To check the setup, submit a short job with the **Unreal Engine** submitter in the Monitor, with the **Perforce** tab filled in
+when you use Perforce, and read the worker's log of the task.
+
+Job options
++++++++++++
+
+Every job gives the plugin these options:
 
 .. _executable:
 
@@ -38,6 +112,12 @@ The following section outlines the available options for the plugin:
     The former behaves similarly to a classical command-line process where the Editor's exit error code determines the success of the task.
     The latter relies on an internal Editor process to communicate the task success via an `RPC <https://docs.python.org/3/library/xmlrpc.html>`_ protocol.
     The default option is set to ``true``.
+
+* **PerforcePort**, **PerforceStream**, **PerforceDepotPath**, **PerforceChangelist**, **PerforceShelvedChangelist**, **PerforceForceSync**:
+    When ``PerforceChangelist`` is set, the worker gets the project from Perforce before Unreal starts and sets ``ProjectRoot``,
+    so ``{ProjectRoot}`` in the executable and project file point into it. ``PerforceStream`` or, for workspaces without a stream,
+    ``PerforceDepotPath`` says what to sync. ``PerforceShelvedChangelist`` is unshelved after syncing, and ``PerforceForceSync``
+    set to ``true`` syncs every file again. See `Perforce`_ below.
 
 The following is an example snippet of the plugin options, which launches the editor and executes a custom Python script:
 
@@ -116,3 +196,37 @@ All the available options on the Unreal Engine plugin are listed below:
     Required=false
     DisableIfBlank=true
 
+
+Perforce
+++++++++
+
+Jobs that name a Perforce changelist render the files of that changelist. The Unreal submitter adds the Perforce options when
+the editor uses Perforce, and the **Perforce** tab of the **Unreal Engine** submitter in the Deadline Monitor adds them for
+jobs submitted from Deadline. In the Monitor, **Latest** is looked up when you submit, so every task renders the same changelist.
+
+Workers get the project in one of two ways, chosen in the `plugin settings`_ in the Deadline repository:
+
+* **A workspace on every worker** (the default):
+    Each worker keeps one workspace per stream or depot path, which every job for it reuses, so later jobs only sync the
+    files that changed. Unshelved files are reverted when the job ends. The workspace root is set with **Workspace root**
+    (default ``~/DeadlinePerforce/{workspace}``) and its name with **Workspace name** (default ``deadline_{worker}_{source}``),
+    where ``{worker}`` is the worker name and ``{source}`` the stream or depot path.
+
+* **A shared copy**:
+    Set **Shared copy** to a directory on a network share that something else keeps synced, for example
+    ``/mnt/projects/{source}``, and **Shared copy workspace** to the name of the workspace that syncs it. Workers render from the
+    shared copy as it is, so they fail jobs that were submitted from another changelist than the one that workspace has, and jobs
+    with shelved files. Unreal writes *Saved*, *Intermediate* and its virtual texture cache to **Local folder for Saved and
+    Intermediate** (default ``~/DeadlineUnreal/{worker}``), because many workers render from the shared copy at the same time.
+
+Workers run ``p4`` (set with **p4 executable**) as the operating system user of the Deadline worker, as the Perforce user in
+**Perforce user**, or ``P4USER`` when that is empty. That user needs a valid login ticket on every worker, for example from
+running ``p4 -u <user> login -a`` once as the worker's user. A read-only user in a group with a long ticket timeout works well
+for render nodes. Don't put passwords in the job or the plugin settings, which Monitor users can read.
+
+Platforms
++++++++++
+
+Linux workers add ``-RenderOffscreen`` unless the job already has it, because they often run without a display. When the job's
+executable doesn't exist on the worker, the worker uses the same executable in its own platform's *Binaries* folder, so jobs
+from Windows artists can render on Linux workers when the engine has binaries for both, for example in Perforce.
