@@ -205,6 +205,9 @@ class MRQRender(BaseRPC):
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
         )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
+        )
 
         # Set executor finished callbacks
         executor.on_executor_finished_delegate.add_callable(
@@ -247,6 +250,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -297,6 +303,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -449,6 +458,76 @@ class MRQRender(BaseRPC):
 
             # Update the paths on the deadline job
             self.proxy.update_job_output_filenames(list(file_patterns))
+
+    def _on_job_started_callback(self, job):
+        """
+        Callback to execute when a job starts rendering
+
+        Movie Render Graph jobs only report finished shots when they flush
+        their files to disk after every shot, so the file names of a graph
+        job never reach Deadline. Send the output directory of a graph job
+        instead, while the job is still valid.
+
+        :param job: Movie pipeline executor job
+        """
+        is_using_graph = getattr(job, "is_using_graph_configuration", None)
+        if not is_using_graph or not is_using_graph():
+            return
+
+        # Reporting the output must never fail the render
+        try:
+            directory = self._resolve_graph_output_directory(job)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output directory: {err}")
+            return
+
+        if directory:
+            directory = os.path.normpath(directory).replace("\\", "/")
+            unreal.log(f"Updating remote output directory: {directory}")
+            self.proxy.update_job_output_directories([directory])
+
+    @staticmethod
+    def _resolve_graph_output_directory(job):
+        """
+        Resolves the output directory of a Movie Render Graph job
+
+        Unreal's own resolve_output_directory_from_job fails for graph jobs
+        in Unreal Engine 5.8, because it resolves the version number before
+        it sets the evaluated graph. This does the same in working order.
+
+        :param job: Movie pipeline executor job using a graph
+        :return: Output directory or an empty string
+        """
+        context = unreal.MovieGraphTraversalContext()
+        context.job = job
+        evaluated_graph, error = job.get_graph_preset().create_flattened_graph(
+            context
+        )
+        if not evaluated_graph:
+            unreal.log_warning(f"Could not evaluate the render graph: {error}")
+            return ""
+
+        output_settings = evaluated_graph.get_setting_for_branch(
+            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
+        )
+        if not output_settings:
+            return ""
+
+        params = unreal.MovieGraphFilenameResolveParams()
+        params.job = job
+        params.evaluated_config = evaluated_graph
+        params.initialization_time = unreal.MathLibrary.utc_now()
+        identifier = params.render_data_identifier
+        identifier.root_branch_name = "Globals"
+        params.render_data_identifier = identifier
+        params.version = unreal.MovieGraphLibrary.resolve_version_number(
+            params, False
+        )
+
+        directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(
+            output_settings.output_directory.path, params
+        )
+        return directory
 
     def _on_job_finished(self, executor=None, success=None):
         """

@@ -87,6 +87,12 @@ Each job in the queue becomes one Deadline job named after the MRQ job, with one
 task per shot. Workers report each shot's progress back to Deadline, and the
 job's output folder can be opened from the Monitor.
 
+The output overrides work for jobs with a classic configuration and for jobs
+using a Movie Render Graph. For a graph, the worker puts the output folder on a
+Global Output Settings node in front of the graph's output and the file name
+format on every file output node, in memory only, so the graph asset itself is
+not changed.
+
 A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
 Jobs then use the editor and project of the user who submits them, so one
 preset works for everyone, whatever their install path.
