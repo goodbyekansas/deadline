@@ -18,6 +18,21 @@ from DeadlineRPC import (
 )
 
 
+def add_render_offscreen(arguments):
+    """
+    Adds -RenderOffscreen to Unreal's arguments on Linux workers
+
+    Linux workers often run without a display, which Unreal needs to open its
+    window. Jobs that already render offscreen are left as they are.
+
+    :param str arguments: Unreal command line arguments
+    :return: Arguments to start Unreal with
+    """
+    if sys.platform.startswith("linux") and "-renderoffscreen" not in arguments.lower():
+        return f"{arguments} -RenderOffscreen"
+    return arguments
+
+
 def GetDeadlinePlugin():
     """
     Deadline calls this function to get am instance of our class
@@ -570,7 +585,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
             "-allowstdoutlogverbosity",
         ]
 
-        arguments = " ".join(job_command_args)
+        arguments = add_render_offscreen(" ".join(job_command_args))
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
 
         return arguments
@@ -798,6 +813,8 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
                 "-allowstdoutlogverbosity",
             ]
         )
+
+        startup_args = add_render_offscreen(startup_args)
 
         self._deadline_plugin.LogInfo(
             "Render Arguments: {args}".format(args=startup_args)

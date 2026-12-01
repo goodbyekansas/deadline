@@ -261,15 +261,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # check for required fields in pluginInfo
-        if "Executable" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"Executable\" key")
-        elif not plugin_info["Executable"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tExecutable value cannot be empty")
-        if "ProjectFile" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"ProjectFile\" key")
-        elif not plugin_info["ProjectFile"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tProjectFile value cannot be empty")
+        # A preset can leave the executable and project empty, so the same
+        # preset works for everyone. Those jobs use the editor and project of
+        # the user who submits them, like a new preset does.
+        default_plugin_info = (
+            unreal.get_default_object(unreal.DeadlineJobPreset)
+            .get_editor_property("job_preset_struct")
+            .get_editor_property("plugin_info")
+        )
+        for key in ("Executable", "ProjectFile"):
+            if not plugin_info.get(key):
+                plugin_info[key] = default_plugin_info.get(key, "")
+            if not plugin_info[key]:
+                raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
 
         # Update the job info with overrides from the UI
         if job.batch_name:
@@ -336,7 +340,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
             # Set the game override
             if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                game_override_class = setting.game_mode_override
+                # Unreal Engine 5.5 deprecated game_mode_override, which is
+                # always None since then, in favour of soft_game_mode_override.
+                game_override_class = (
+                    setting.soft_game_mode_override
+                    if hasattr(setting, "soft_game_mode_override")
+                    else setting.game_mode_override
+                )
+
+        # Jobs without a game override setting, or with its game mode cleared,
+        # boot into the movie pipeline game mode like Unreal's own executor.
+        if not game_override_class:
+            game_override_class = unreal.MoviePipelineGameMode.static_class()
 
         # This triggers the editor to start looking for render jobs when it
         # finishes loading.
