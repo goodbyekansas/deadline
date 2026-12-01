@@ -261,15 +261,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # check for required fields in pluginInfo
-        if "Executable" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"Executable\" key")
-        elif not plugin_info["Executable"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tExecutable value cannot be empty")
-        if "ProjectFile" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"ProjectFile\" key")
-        elif not plugin_info["ProjectFile"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tProjectFile value cannot be empty")
+        # A preset can leave the executable and project empty, so the same
+        # preset works for everyone. Those jobs use the editor and project of
+        # the user who submits them, like a new preset does.
+        default_plugin_info = (
+            unreal.get_default_object(unreal.DeadlineJobPreset)
+            .get_editor_property("job_preset_struct")
+            .get_editor_property("plugin_info")
+        )
+        for key in ("Executable", "ProjectFile"):
+            if not plugin_info.get(key):
+                plugin_info[key] = default_plugin_info.get(key, "")
+            if not plugin_info[key]:
+                raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
 
         # Update the job info with overrides from the UI
         if job.batch_name:
