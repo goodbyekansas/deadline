@@ -336,7 +336,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
             # Set the game override
             if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                game_override_class = setting.game_mode_override
+                # Unreal Engine 5.5 deprecated game_mode_override, which is
+                # always None since then, in favour of soft_game_mode_override.
+                game_override_class = (
+                    setting.soft_game_mode_override
+                    if hasattr(setting, "soft_game_mode_override")
+                    else setting.game_mode_override
+                )
+
+        # Jobs without a game override setting, or with its game mode cleared,
+        # boot into the movie pipeline game mode like Unreal's own executor.
+        if not game_override_class:
+            game_override_class = unreal.MoviePipelineGameMode.static_class()
 
         # This triggers the editor to start looking for render jobs when it
         # finishes loading.
