@@ -20,17 +20,19 @@ from DeadlineRPC import (
 import perforce_sync
 
 
-def add_render_offscreen(arguments):
+def add_render_offscreen(arguments, enabled):
     """
-    Adds -RenderOffscreen to Unreal's arguments on Linux workers
+    Adds -RenderOffscreen to Unreal's arguments, so Unreal renders without
+    opening a window
 
-    Linux workers often run without a display, which Unreal needs to open its
-    window. Jobs that already render offscreen are left as they are.
+    Workers often run without a display or as a service without a desktop.
+    Jobs that already render offscreen are left as they are.
 
     :param str arguments: Unreal command line arguments
+    :param bool enabled: The plugin's Render offscreen setting
     :return: Arguments to start Unreal with
     """
-    if sys.platform.startswith("linux") and "-renderoffscreen" not in arguments.lower():
+    if enabled and "-renderoffscreen" not in arguments.lower():
         return f"{arguments} -RenderOffscreen"
     return arguments
 
@@ -739,7 +741,12 @@ class UnrealEngineManagedProcess(ManagedProcess):
         ]
 
         arguments = add_user_dir(
-            add_render_offscreen(" ".join(job_command_args)),
+            add_render_offscreen(
+                " ".join(job_command_args),
+                StringUtils.ParseBoolean(
+                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
+                ),
+            ),
             self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
         )
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
@@ -973,7 +980,12 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         )
 
         startup_args = add_user_dir(
-            add_render_offscreen(startup_args),
+            add_render_offscreen(
+                startup_args,
+                StringUtils.ParseBoolean(
+                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
+                ),
+            ),
             self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
         )
 

@@ -32,6 +32,14 @@ Index=2
 Default=300
 Description=The amount of seconds the RPC process should wait for a connection from Unreal
 
+[RenderOffscreen]
+Type=boolean
+Label=Render offscreen
+Category=Options
+Index=3
+Default=True
+Description=Start Unreal with -RenderOffscreen, so it renders without opening a window. Workers without a display, or running as a service, need it. Turn it off to see Unreal's window while it renders.
+
 [PerforceExecutable]
 Type=String
 Label=p4 executable

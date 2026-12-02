@@ -40,6 +40,10 @@ Plugin settings
    * - RPC Process Wait time
      - ``300``
      - Seconds a worker waits for Unreal to connect before it fails the task.
+   * - Render offscreen
+     - on
+     - Starts Unreal with ``-RenderOffscreen``, so it renders without opening a window. Workers without a display, or
+       running as a service, need it. Turn it off to watch Unreal's window while it renders.
    * - p4 executable
      - ``p4``
      - The ``p4`` command line client on the workers.
@@ -72,7 +76,7 @@ Setting up the workers
   the engine is kept in Perforce. Deadline path mappings apply to the executable and project file.
 * For Perforce jobs, every worker needs the ``p4`` command line client and a valid login for the Perforce user, see `Perforce`_.
   Workers that sync their own workspace need room for the whole stream on the drive of **Workspace root**.
-* Linux workers don't need a display. They render offscreen, see `Platforms`_.
+* Workers don't need a display. They render offscreen, see `Platforms`_.
 
 To check the setup, submit a short job with the **Unreal Engine** submitter in the Monitor, with the **Perforce** tab filled in
 when you use Perforce, and read the worker's log of the task.
@@ -227,6 +231,7 @@ for render nodes. Don't put passwords in the job or the plugin settings, which M
 Platforms
 +++++++++
 
-Linux workers add ``-RenderOffscreen`` unless the job already has it, because they often run without a display. When the job's
+Workers add ``-RenderOffscreen`` unless the job already has it or **Render offscreen** is turned off. Unreal then renders
+without a window, which workers without a display or running as a service need. When the job's
 executable doesn't exist on the worker, the worker uses the same executable in its own platform's *Binaries* folder, so jobs
 from Windows artists can render on Linux workers when the engine has binaries for both, for example in Perforce.
