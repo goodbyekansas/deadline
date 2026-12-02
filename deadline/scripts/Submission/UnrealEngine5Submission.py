@@ -14,21 +14,23 @@ from DeadlineUI.Controls.Scripting.DeadlineScriptDialog import DeadlineScriptDia
 SCRIPT_DIALOG = None
 SETTINGS = None
 
+# The plugin's folder, from the repository's custom folder when it is
+# installed there, like Deadline itself looks for plugins
+plugin_path = RepositoryUtils.GetRepositoryPath("plugins/UnrealEngine5", True)
+
 # Add the plugin directory to the python path
-path = os.path.join(RepositoryUtils.GetPluginsDirectory(), "UnrealEngine5", "ue_utils")
+path = os.path.join(plugin_path, "ue_utils")
 
 if path not in sys.path:
     print("Adding `{path}` to python path".format(path=path))
     sys.path.insert(0, path)
 
 # The Perforce helpers live next to the plugin
-plugin_path = os.path.join(RepositoryUtils.GetPluginsDirectory(), "UnrealEngine5")
 if plugin_path not in sys.path:
     sys.path.insert(0, plugin_path)
 
 # Deferred import to prevent script from breaking every job
 import submit_deadline_job
-import perforce_sync
 
 def __main__(*args):
     global SCRIPT_DIALOG
@@ -345,7 +347,7 @@ def __main__(*args):
         "Sync to the latest submitted changelist. It is looked up when you "
         "submit, so every task renders the same files.",
     )
-    sync_latest_box.ValueModified.connect(_sync_latest)
+    sync_latest_box.ValueModified.connect(_enable_perforce)
     SCRIPT_DIALOG.AddControlToGrid(
         "ShelvedLabel", "LabelControl", "Shelved Changelist", 7, 0,
         "Optional shelved changelist that workers unshelve after syncing", False,
@@ -402,7 +404,6 @@ def __main__(*args):
     SCRIPT_DIALOG.EnabledStickySaving(SETTINGS, GetSettingsFilename())
 
     # Make sure the dialogs are in the correct state
-    _sync_latest()
     _enable_perforce()
 
     SCRIPT_DIALOG.ShowDialog(False)
@@ -412,13 +413,6 @@ def GetSettingsFilename():
     return Path.Combine(
         ClientUtils.GetUsersSettingsDirectory(), "UnrealEngineSettings.ini"
     )
-
-
-def _sync_latest(*args):
-    """Enable or disable Changelist box"""
-    global SCRIPT_DIALOG
-
-    _enable_perforce()
 
 
 def _enable_perforce(*args):
@@ -444,6 +438,9 @@ def _perforce_plugin_info():
 
     :return: dict of plugin info entries
     """
+    # Imported here, so the submitter still opens when the plugin is older
+    import perforce_sync
+
     server = SCRIPT_DIALOG.GetValue("ServerBox").strip()
     stream = SCRIPT_DIALOG.GetValue("StreamBox").strip()
     depot_path = SCRIPT_DIALOG.GetValue("DepotPathBox").strip()

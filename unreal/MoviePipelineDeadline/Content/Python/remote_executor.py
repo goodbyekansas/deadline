@@ -199,6 +199,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                     f"See log for more details.",
                     unreal.AppMsgType.OK,
                 )
+                self._warn_unused_shelf(shelved_changelist)
                 self.on_executor_finished_impl()
                 return
 
@@ -235,6 +236,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             f"\nPlease use Deadline Monitor to track render job statuses"
         )
         unreal.log(message)
+        self._warn_unused_shelf(shelved_changelist)
 
         unreal.EditorDialog.show_message(
             "Submission Result", message, unreal.AppMsgType.OK
@@ -253,6 +255,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # type or parameter types.
         return False
 
+    def _warn_unused_shelf(self, shelved_changelist):
+        """
+        Says how to delete the shelved changelist when no job uses it
+
+        :param str shelved_changelist: Shelved changelist, or empty
+        """
+        if shelved_changelist and not self.job_ids:
+            unreal.log_warning(
+                f"No job was submitted with the files shelved in changelist {shelved_changelist}. "
+                f"Delete it with `p4 shelve -d -c {shelved_changelist}` and `p4 change -d {shelved_changelist}`."
+            )
+
     def _get_perforce_state(self):
         """
         Gets the editor's Perforce workspace and asks about opened files
@@ -260,30 +274,59 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         Workers sync to the changelist the editor has, so files that are open
         but not submitted are missing on the farm unless they are shelved.
 
+        Unattended editors, such as the farm job of Submit Movie Render
+        Queue Asset, have no one to ask, so they submit without Perforce
+        when it fails and without the open files.
+
         :return: (PerforceState or None, shelved changelist), or (False, "")
             when the user cancels
         """
-        perforce = perforce_job.get_perforce_state()
-        if not perforce or not perforce.opened_files:
+        unattended = unreal.SystemLibrary.is_unattended()
+        try:
+            perforce = perforce_job.get_perforce_state()
+        except RuntimeError as err:
+            unreal.log_warning(f"Submitting without Perforce: {err}")
+            if unattended:
+                return None, ""
+            answer = unreal.EditorDialog.show_message(
+                "Perforce not available",
+                f"{err}\n\nSubmit without Perforce? Workers then render the files at "
+                f"the job's paths, not the changelist your workspace has.",
+                unreal.AppMsgType.YES_NO,
+                unreal.AppReturnType.NO,
+            )
+            return (None, "") if answer == unreal.AppReturnType.YES else (False, "")
+        if not perforce or not (perforce.opened_files or perforce.unopened_files):
+            return perforce, ""
+        names = [opened["depotFile"] for opened in perforce.opened_files] + [
+            f"{unopened['depotFile']} (not opened)" for unopened in perforce.unopened_files
+        ]
+        if unattended:
+            unreal.log_warning(f"Submitting without {len(names)} files that are not submitted to Perforce.")
             return perforce, ""
 
-        names = [opened["depotFile"] for opened in perforce.opened_files]
         listed = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
+        not_opened = (
+            f" Files that are not opened, because they were made writable or are new, are opened "
+            f"for edit or add first."
+            if perforce.unopened_files else ""
+        )
         answer = unreal.EditorDialog.show_message(
             "Files not submitted to Perforce",
-            f"{len(names)} files are open in Perforce but not submitted. The farm "
+            f"{len(names)} files are changed but not submitted to Perforce. The farm "
             f"renders changelist {perforce.changelist}, which doesn't have these "
             f"changes:\n\n{listed}\n\nShelve the files so the farm renders them "
-            f"too? Your files stay open as they are.",
+            f"too?{not_opened} Your files stay open as they are.",
             unreal.AppMsgType.YES_NO_CANCEL,
             unreal.AppReturnType.NO,
         )
         if answer == unreal.AppReturnType.CANCEL:
             return False, ""
         if answer != unreal.AppReturnType.YES:
-            unreal.log_warning(f"Submitting without {len(names)} files that are open in Perforce.")
+            unreal.log_warning(f"Submitting without {len(names)} files that are not submitted to Perforce.")
             return perforce, ""
 
+        perforce.open_unopened_files()
         shelved_changelist = perforce.shelve_opened_files(
             f"Shelved for a Deadline render of changelist {perforce.changelist}"
         )
@@ -365,19 +408,6 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         if job.author:
             job_info["UserName"] = job.author
-
-        if unreal.Paths.is_project_file_path_set():
-            # Trim down to just "Game.uproject" instead of absolute path.
-            game_name_or_project_file = (
-                unreal.Paths.convert_relative_path_to_full(
-                    unreal.Paths.get_project_file_path()
-                )
-            )
-
-        else:
-            raise RuntimeError(
-                "Failed to get a project name. Please set a project!"
-            )
 
         # Create a new queue with only this job in it and save it to disk,
         # then load it, so we can send it with the REST API
@@ -535,10 +565,6 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         # Get the current commandline args from the plugin info
         plugin_info_cmd_args = [plugin_info.get("CommandLineArguments", "")]
-
-        if not plugin_info.get("ProjectFile"):
-            project_file = plugin_info.get("ProjectFile", game_name_or_project_file)
-            plugin_info["ProjectFile"] = project_file
 
         # This is the map included in the plugin to boot up to.
         project_cmd_args = [

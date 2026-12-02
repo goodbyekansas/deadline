@@ -20,6 +20,21 @@ from DeadlineRPC import (
 import perforce_sync
 
 
+def get_project_root(deadline_plugin):
+    """
+    Returns the folder that `{ProjectRoot}` in a job's paths stands for
+
+    The Perforce sync sets it for the task's process. Without Perforce it can
+    come from the job's or the worker's environment.
+
+    :param deadline_plugin: The Deadline plugin
+    :return: The folder, or empty
+    """
+    return deadline_plugin.GetProcessEnvironmentVariable(
+        "ProjectRoot"
+    ) or deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+
+
 def add_render_offscreen(arguments, enabled):
     """
     Adds -RenderOffscreen to Unreal's arguments, so Unreal renders without
@@ -164,14 +179,6 @@ class UnrealEnginePlugin(DeadlinePlugin):
             self.GetPluginInfoEntryWithDefault("CommandLineMode", "true")
         )
 
-        if self._commandline_mode:
-            self.AddStdoutHandlerCallback(
-                ".*Progress: (\d+)%.*"
-            ).HandleCallback += self._handle_progress
-            self.AddStdoutHandlerCallback(
-                ".*"
-            ).HandleCallback += self._handle_stdout
-
         self.LogInfo("Initialization complete!")
 
     def _on_start_job(self):
@@ -225,6 +232,11 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Execute the render task
         """
+        # A job that is re-queued on the same process renders again without
+        # StartJob, after EndJob reverted the files it unshelved
+        if self._job_ended and not self._perforce_workspace:
+            self._sync_perforce()
+
         # This starts a self-managed process that terminates based on the exit
         # code of the process. 0 means success
         if self._commandline_mode:
@@ -304,24 +316,24 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Called when the job ends
         """
+        if not self._commandline_mode:
+            self.FlushMonitoredManagedProcessStdout(self._unreal_process_name)
+            self.LogWarning("EndJob called")
+            self.ShutdownMonitoredManagedProcess(self._unreal_process_name)
+
+            # Gracefully shutdown the RPC manager. This will also shut down any
+            # threads spun up by the manager
+            if self._deadline_rpc_manager:
+                self._deadline_rpc_manager.shutdown()
+
+            # Mark the job as ended. This also helps us to know when a job has
+            # been re-queued, so we can get a new instance of the RPC manager,
+            # as Deadline calls End Job when an error occurs
+            self._job_ended = True
+
+        # After Unreal has exited, which may still have the unshelved files
+        # open, and on Windows locked
         self._revert_perforce()
-
-        if self._commandline_mode:
-            return
-
-        self.FlushMonitoredManagedProcessStdout(self._unreal_process_name)
-        self.LogWarning("EndJob called")
-        self.ShutdownMonitoredManagedProcess(self._unreal_process_name)
-
-        # Gracefully shutdown the RPC manager. This will also shut down any
-        # threads spun up by the manager
-        if self._deadline_rpc_manager:
-            self._deadline_rpc_manager.shutdown()
-
-        # Mark the job as ended. This also helps us to know when a job has
-        # been re-queued, so we can get a new instance of the RPC manager,
-        # as Deadline calls End Job when an error occurs
-        self._job_ended = True
 
     def _on_process_exit(self):
         # If the process ends unexpectedly, make sure we shut down the manager
@@ -360,7 +372,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
                 root_template=self.GetConfigEntryWithDefault(
                     "PerforceWorkspaceRoot", "~/DeadlinePerforce/{workspace}"
                 ),
-                worker=self.GetSlaveName(),
+                worker=self._worker_name(),
                 changelist=changelist,
                 stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
                 depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
@@ -374,10 +386,22 @@ class UnrealEnginePlugin(DeadlinePlugin):
             )
         except Exception as err:
             self.FailRender(f"Could not sync the Perforce workspace: {err}")
-            return
 
         self.SetProcessEnvironmentVariable("ProjectRoot", self._perforce_workspace.root)
         self.LogInfo(f"Synced `{self._perforce_workspace.root}` to changelist {changelist}")
+
+    def _worker_name(self):
+        """
+        Returns the worker name for the Perforce templates
+
+        Task threads after the first get their thread number added, so
+        workers that render concurrent tasks give each its own workspace and
+        user folder instead of syncing and reverting the same one.
+
+        :return: Worker name
+        """
+        thread = self.GetThreadNumber()
+        return self.GetSlaveName() if thread == 0 else f"{self.GetSlaveName()}_{thread}"
 
     def _use_shared_copy(self, changelist):
         """
@@ -389,6 +413,10 @@ class UnrealEnginePlugin(DeadlinePlugin):
 
         :param str changelist: Changelist the job was submitted from
         """
+        source = (
+            self.GetPluginInfoEntryWithDefault("PerforceStream", "")
+            or self.GetPluginInfoEntryWithDefault("PerforceDepotPath", "")
+        )
         try:
             root = perforce_sync.use_shared_copy(
                 executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
@@ -396,7 +424,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
                 user=self.GetConfigEntryWithDefault("PerforceUser", ""),
                 root_template=self.GetConfigEntryWithDefault("PerforceSharedRoot", ""),
                 workspace_template=self.GetConfigEntryWithDefault("PerforceSharedWorkspace", ""),
-                worker=self.GetSlaveName(),
+                worker=self._worker_name(),
                 changelist=changelist,
                 stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
                 depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
@@ -405,15 +433,17 @@ class UnrealEnginePlugin(DeadlinePlugin):
                 ).strip(),
                 log=self.LogInfo,
             )
+            user_dir = os.path.expanduser(
+                perforce_sync.fill_template(
+                    self.GetConfigEntryWithDefault("PerforceSharedUserDir", "~/DeadlineUnreal/{worker}"),
+                    "Local folder for Saved and Intermediate",
+                    worker=perforce_sync.safe_name(self._worker_name()),
+                    source=perforce_sync.safe_name(source),
+                )
+            )
         except Exception as err:
             self.FailRender(f"Could not use the shared copy of the project: {err}")
-            return
 
-        user_dir = os.path.expanduser(
-            self.GetConfigEntryWithDefault(
-                "PerforceSharedUserDir", "~/DeadlineUnreal/{worker}"
-            ).format(worker=perforce_sync.safe_name(self.GetSlaveName()))
-        )
         self.SetProcessEnvironmentVariable("ProjectRoot", root)
         self.SetProcessEnvironmentVariable("UnrealUserDir", user_dir)
         self.LogInfo(f"Using the shared copy `{root}` at changelist {changelist}")
@@ -430,20 +460,6 @@ class UnrealEnginePlugin(DeadlinePlugin):
             self.LogWarning(f"Could not revert the Perforce workspace: {err}")
         self._perforce_workspace = None
 
-    def _handle_stdout(self):
-        """
-        Handle stdout
-        """
-        self._deadline_plugin.LogInfo(self.GetRegexMatch(0))
-
-    def _handle_progress(self):
-        """
-        Handles any progress reports
-        :return:
-        """
-        progress = float(self.GetRegexMatch(1))
-        self.SetProgress(progress)
-
     def _get_startup_directory(self):
         """
         Get startup directory
@@ -452,7 +468,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
             "StartupDirectory", ""
         ).strip()
         # Get the project root path
-        project_root = self.GetProcessEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self)
 
         if startup_dir:
             if project_root:
@@ -566,9 +582,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 )
             )
 
-    def _handle_std_out(self):
-        self._deadline_plugin.LogInfo(self.GetRegexMatch(0))
-
     # Callback for when a line of stdout contains a WARNING message.
     def _handle_stdout_warning(self):
         self._deadline_plugin.LogWarning(self.GetRegexMatch(0))
@@ -593,8 +606,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
         if not self._temp_rpc_client:
             self._temp_rpc_client = self._deadline_rpc_manager.get_temporary_client_proxy()
 
-
-        print("Is server and client connected?", self._temp_rpc_client.is_connected())
 
         # Make sure we have a manager running, and we can establish a connection
         if not self._temp_rpc_client.is_connected():
@@ -650,9 +661,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         # Resolve any path mappings required
         executable = RepositoryUtils.CheckPathMapping(executable)
 
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        ) or self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self._deadline_plugin)
 
         # If a project root is specified in the environment, it is assumed a
         # previous process resolves the root location of the executable and
@@ -691,9 +700,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         uproject = RepositoryUtils.CheckPathMapping(uproject)
 
         # Get the project root path
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        ) or self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -708,7 +715,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 self._deadline_plugin.FailRender("Could not find executable path to resolve relative path.")
 
             # Find executable root
-            import re
             engine_dir = re.findall("([\s\S]*.Engine)", self._executable_path)
             if not engine_dir:
                 self._deadline_plugin.FailRender("Could not find executable Engine directory.")
@@ -821,19 +827,11 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
             ".*Progress: (\d+)%.*"
         ).HandleCallback += self._handle_progress
 
-        # self.AddStdoutHandlerCallback("LogPython: Error:.*").HandleCallback += self._handle_stdout_error
-
         # Get the current frames for the task
         current_task_frames = self._deadline_plugin.GetCurrentTask().TaskFrameString
 
         # Set the frames sting as an environment variable
         self.SetEnvironmentVariable("CURRENT_RENDER_FRAMES", current_task_frames)
-
-    def _handle_stdout_error(self):
-        """
-        Callback for when a line of stdout contains an ERROR message.
-        """
-        self._deadline_plugin.FailRender(self.GetRegexMatch(0))
 
     def _check_exit_code(self, exit_code):
         """
@@ -871,9 +869,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         # Get the executable from the plugin
         executable = RepositoryUtils.CheckPathMapping(executable)
         # Get the project root path
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        )
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -914,9 +910,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         project_file = RepositoryUtils.CheckPathMapping(project_file)
 
         # Get the project root path
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        )
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -938,7 +932,6 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
                 self._deadline_plugin.FailRender("Could not find executable path to resolve relative path.")
 
             # Find executable root
-            import re
             engine_dir = re.findall("([\s\S]*.Engine)", self._executable_path)
             if not engine_dir:
                 self._deadline_plugin.FailRender("Could not find executable Engine directory.")

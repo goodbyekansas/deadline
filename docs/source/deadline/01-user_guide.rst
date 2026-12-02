@@ -67,7 +67,11 @@ Plugin settings
      - Where Unreal writes when it renders from the shared copy.
 
 The Perforce settings only matter for jobs that name a Perforce changelist, see `Perforce`_. ``{worker}`` is the worker's name,
-``{source}`` the job's stream or depot path and ``{workspace}`` the workspace name.
+``{source}`` the job's stream or depot path and ``{workspace}`` the workspace name. On workers that render concurrent tasks,
+``{worker}`` gets the task thread's number added for every thread after the first, for example ``render01_1``, so each task
+has its own workspace and folder. ``~`` is the home folder of the user the Deadline worker runs as. For a worker running as a
+Windows service, that is the system profile under ``C:\Windows\System32\config\systemprofile``, so set the folders to a drive
+with room instead.
 
 Setting up the workers
 ----------------------
@@ -212,7 +216,9 @@ Workers get the project in one of two ways, chosen in the `plugin settings`_ in 
 
 * **A workspace on every worker** (the default):
     Each worker keeps one workspace per stream or depot path, which every job for it reuses, so later jobs only sync the
-    files that changed. Unshelved files are reverted when the job ends. The workspace root is set with **Workspace root**
+    files that changed. Unshelved files are reverted when the job ends, after Unreal has exited, and files the shelf added are deleted.
+    Exclusive files (``+l``), the usual type for Unreal assets, can't be opened on the worker while the artist still has them
+    open, so workers write those from the shelf without opening them and put them back the same way. The workspace root is set with **Workspace root**
     (default ``~/DeadlinePerforce/{workspace}``) and its name with **Workspace name** (default ``deadline_{worker}_{source}``),
     where ``{worker}`` is the worker name and ``{source}`` the stream or depot path.
 
@@ -220,13 +226,16 @@ Workers get the project in one of two ways, chosen in the `plugin settings`_ in 
     Set **Shared copy** to a directory on a network share that something else keeps synced, for example
     ``/mnt/projects/{source}``, and **Shared copy workspace** to the name of the workspace that syncs it. Workers render from the
     shared copy as it is, so they fail jobs that were submitted from another changelist than the one that workspace has, and jobs
-    with shelved files. Unreal writes *Saved*, *Intermediate* and its virtual texture cache to **Local folder for Saved and
+    with shelved files. The changelist is the newest one of all files the workspace has synced, including files a stream imports
+    from other depot paths. **Force Full Sync** has no effect here, since workers don't sync the shared copy. Unreal writes
+    *Saved*, *Intermediate* and its virtual texture cache to **Local folder for Saved and
     Intermediate** (default ``~/DeadlineUnreal/{worker}``), because many workers render from the shared copy at the same time.
 
 Workers run ``p4`` (set with **p4 executable**) as the operating system user of the Deadline worker, as the Perforce user in
 **Perforce user**, or ``P4USER`` when that is empty. That user needs a valid login ticket on every worker, for example from
-running ``p4 -u <user> login -a`` once as the worker's user. A read-only user in a group with a long ticket timeout works well
-for render nodes. Don't put passwords in the job or the plugin settings, which Monitor users can read.
+running ``p4 -u <user> login -a`` once as the worker's user. A user in a group with a long ticket timeout works well for
+render nodes. It needs ``open`` access to unshelve files, while ``read`` access is enough when nobody shelves files for the
+farm and with a shared copy. Don't put passwords in the job or the plugin settings, which Monitor users can read.
 
 Platforms
 +++++++++

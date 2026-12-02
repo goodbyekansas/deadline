@@ -16,14 +16,6 @@ Index=0
 Default=True
 Description=Not configurable
 
-[Executable]
-Type=String
-Label=Executable to test job submission
-Category=Options
-Index=1
-Default=C:\Windows\System32\cmd.exe
-Description=Unreal Executable to process the job
-
 [RPCWaitTime]
 Type=Integer
 Label=RPC Process Wait time
@@ -94,4 +86,4 @@ Label=Local folder for Saved and Intermediate
 Category=Perforce
 Index=6
 Default=~/DeadlineUnreal/{worker}
-Description=When rendering from the shared copy, Unreal writes Saved and Intermediate here (-UserDir) instead of into the shared project. {worker} is the worker name.
+Description=When rendering from the shared copy, Unreal writes Saved and Intermediate here (-UserDir) instead of into the shared project. {worker} is the worker name and {source} the stream or depot path.

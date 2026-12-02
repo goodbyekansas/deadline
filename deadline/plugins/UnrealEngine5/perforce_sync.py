@@ -11,6 +11,10 @@ import os
 import re
 import subprocess
 
+# Files a job wrote from a shelf without opening them, which revert() puts
+# back. Kept in the workspace root, so it belongs to the workspace.
+PRINTED_FILES = ".deadline_printed_files"
+
 
 def safe_name(text):
     """
@@ -22,9 +26,49 @@ def safe_name(text):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_")
 
 
-def run_p4(executable, port, user, *args, input_text=None, log=print):
+def fill_template(template, setting, **tokens):
+    """
+    Fills in the {tokens} of a plugin setting
+
+    :param str template: Value of the setting
+    :param str setting: Name of the setting, for the error message
+    :param tokens: Values of the tokens the setting can use
+    :return: The filled in value
+    :raises ValueError: When the setting uses an unknown token
+    """
+    try:
+        return template.format(**tokens)
+    except (KeyError, IndexError, ValueError) as err:
+        known = ", ".join("{" + name + "}" for name in tokens)
+        raise ValueError(f"Could not fill in the {setting} setting `{template}` ({err}). It can use {known}.") from err
+
+
+def parse_tagged(output):
+    """
+    Parses `p4 -ztag` output into one dict per record
+
+    :param str output: Output of a p4 command run with -ztag
+    :return: list of dicts
+    """
+    # Values such as descriptions can contain blank lines, so a record ends
+    # when a key comes again rather than at a blank line.
+    records = [{}]
+    for line in output.splitlines():
+        if not line.startswith("... ") or line.startswith("... ... "):
+            continue
+        key, _, value = line[4:].partition(" ")
+        if key in records[-1]:
+            records.append({})
+        records[-1][key] = value
+    return [record for record in records if record]
+
+
+def run_p4(executable, port, user, *args, input_text=None, log=print, warnings=None):
     """
     Runs a p4 command
+
+    p4 reports problems with single files as warnings and still succeeds,
+    so warnings are logged, and also collected when a list is given.
 
     :param str executable: The p4 command line client
     :param str port: Perforce server, P4PORT, or empty to use the environment
@@ -32,6 +76,7 @@ def run_p4(executable, port, user, *args, input_text=None, log=print):
     :param args: p4 global options, command and arguments
     :param str input_text: Text to send to the command's input
     :param log: Function that logs a message
+    :param list warnings: List to add the command's warnings to
     :return: The command's output
     """
     command = [executable]
@@ -41,11 +86,20 @@ def run_p4(executable, port, user, *args, input_text=None, log=print):
         command += ["-u", user]
     command += list(args)
     log(f"Running `{' '.join(command)}`")
-    result = subprocess.run(command, input=input_text, capture_output=True, text=True)
+    # p4 writes file names as UTF-8, which the Windows default code page
+    # can't always decode. surrogateescape keeps any other bytes, so paths
+    # sent back to p4 stay the same.
+    result = subprocess.run(
+        command, input=input_text, capture_output=True, encoding="utf-8", errors="surrogateescape"
+    )
     if result.returncode != 0:
         raise RuntimeError(
             f"`{' '.join(command)}` failed: {(result.stderr or result.stdout).strip()}"
         )
+    if result.stderr.strip():
+        log(result.stderr.strip())
+        if warnings is not None:
+            warnings.extend(result.stderr.strip().splitlines())
     return result.stdout
 
 
@@ -93,17 +147,18 @@ class PerforceWorkspace:
         self.root = root
         self.log = log
 
-    def run(self, *args, input_text=None):
+    def run(self, *args, input_text=None, warnings=None):
         """
         Runs a p4 command in this workspace
 
         :param args: p4 command and its arguments
         :param str input_text: Text to send to the command's input
+        :param list warnings: List to add the command's warnings to
         :return: The command's output
         """
         return run_p4(
             self.executable, self.port, self.user, "-c", self.name, *args,
-            input_text=input_text, log=self.log,
+            input_text=input_text, log=self.log, warnings=warnings,
         )
 
     def create(self, stream="", depot_path=""):
@@ -117,11 +172,14 @@ class PerforceWorkspace:
             spec = self.run("client", "-o", "-S", stream, self.name)
         else:
             spec = self.run("client", "-o", self.name)
+            # Quoted, since depot paths can have spaces
             spec = spec.split("\nView:")[0] + (
-                f"\nView:\n\t{depot_path.rstrip('/')}/... //{self.name}/...\n"
+                f'\nView:\n\t"{depot_path.rstrip("/")}/..." "//{self.name}/..."\n'
             )
 
-        spec = re.sub(r"(?m)^Root:.*$", f"Root:\t{self.root}", spec)
+        # A function, since re.sub reads backslashes in a replacement string
+        # as escapes, like the \U of C:\Users
+        spec = re.sub(r"(?m)^Root:.*$", lambda match: f"Root:\t{self.root}", spec)
         # Workers own their files, so syncs may overwrite whatever Unreal
         # wrote into the workspace.
         spec = re.sub(
@@ -134,8 +192,24 @@ class PerforceWorkspace:
     def revert(self):
         """
         Reverts every file open in the workspace, such as unshelved files
+
+        -w also deletes files that were opened for add, which a plain revert
+        leaves on disk for every later job. Files that unshelve() wrote
+        without opening them get the workspace's revision back.
         """
-        self.run("revert", f"//{self.name}/...")
+        self.run("revert", "-w", f"//{self.name}/...")
+
+        printed = os.path.join(self.root, PRINTED_FILES)
+        if not os.path.exists(printed):
+            return
+        with open(printed, encoding="utf-8", errors="surrogateescape") as file:
+            files = [line.rstrip("\n").split("\t", 1) for line in file if line.strip()]
+        for _, path in files:
+            if os.path.exists(path):
+                os.remove(path)
+        # Files that the shelf added have no revision here and stay deleted
+        self.run("-x", "-", "sync", "-f", input_text="\n".join(f"{depot}#have" for depot, _ in files))
+        os.remove(printed)
 
     def sync(self, changelist, force=False):
         """
@@ -150,9 +224,46 @@ class PerforceWorkspace:
         """
         Unshelves files from a shelved changelist into the workspace
 
+        Unreal assets are usually exclusive files (+l), which p4 doesn't open
+        here while the artist still has them open, and only warns about.
+        Those files are written from the shelf without opening them, and
+        revert() puts them back.
+
         :param str changelist: Shelved changelist number
+        :raises RuntimeError: When a file can't be unshelved
         """
-        self.run("unshelve", "-f", "-s", changelist)
+        warnings = []
+        self.run("unshelve", "-f", "-s", changelist, warnings=warnings)
+        problems = [line for line in warnings if "exclusive file already opened" not in line]
+        if problems:
+            raise RuntimeError(f"Could not unshelve changelist {changelist}: {' '.join(problems)}")
+
+        opened = {record["depotFile"] for record in parse_tagged(self.run("-ztag", "opened"))}
+        shelf = parse_tagged(self.run("-ztag", "describe", "-S", "-s", changelist))[0]
+        missing = {}
+        index = 0
+        while f"depotFile{index}" in shelf:
+            if shelf[f"depotFile{index}"] not in opened:
+                missing[shelf[f"depotFile{index}"]] = shelf[f"action{index}"]
+            index += 1
+        if not missing:
+            return
+
+        where = parse_tagged(self.run("-x", "-", "-ztag", "where", input_text="\n".join(missing)))
+        local = {record["depotFile"]: record["path"] for record in where if "path" in record}
+        # Written down before the files change, so revert() also puts them
+        # back when the job stops halfway
+        with open(
+            os.path.join(self.root, PRINTED_FILES), "a", encoding="utf-8", errors="surrogateescape"
+        ) as file:
+            file.writelines(f"{depot}\t{local[depot]}\n" for depot in missing)
+        for depot, action in missing.items():
+            self.log(f"`{depot}` is open in another workspace, so it is written from the shelf without opening it")
+            if "delete" in action:
+                if os.path.exists(local[depot]):
+                    os.remove(local[depot])
+            else:
+                self.run("print", "-q", "-o", local[depot], f"{depot}@={changelist}")
 
 
 def sync_workspace(
@@ -193,8 +304,8 @@ def sync_workspace(
         raise ValueError("A Perforce job needs a stream or a depot path.")
 
     tokens = {"worker": safe_name(worker), "source": safe_name(stream or depot_path)}
-    name = safe_name(name_template.format(**tokens))
-    root = os.path.expanduser(root_template.format(workspace=name, **tokens))
+    name = safe_name(fill_template(name_template, "Workspace name", **tokens))
+    root = os.path.expanduser(fill_template(root_template, "Workspace root", workspace=name, **tokens))
 
     workspace = PerforceWorkspace(executable, port, user, name, root, log)
     workspace.create(stream=stream, depot_path=depot_path)
@@ -253,17 +364,19 @@ def use_shared_copy(
         )
 
     tokens = {"worker": safe_name(worker), "source": safe_name(source)}
-    root = os.path.expanduser(root_template.format(**tokens))
-    workspace = workspace_template.format(**tokens)
+    root = os.path.expanduser(fill_template(root_template, "Shared copy", **tokens))
+    workspace = fill_template(workspace_template, "Shared copy workspace", **tokens)
     if not workspace:
         raise ValueError(
             "Set the workspace that syncs the shared copy in the plugin "
             "settings, so workers can check its changelist."
         )
 
+    # Every file the workspace has, like the editor's //<client>/...#have, so
+    # files a stream imports from other depot paths count too
     output = run_p4(
         executable, port, user, "-ztag", "changes", "-m1", "-s", "submitted",
-        f"{source.rstrip('/')}/...@{workspace}", log=log,
+        f"//...@{workspace}", log=log,
     )
     have = next(
         (line.split()[2] for line in output.splitlines() if line.startswith("... change ")),

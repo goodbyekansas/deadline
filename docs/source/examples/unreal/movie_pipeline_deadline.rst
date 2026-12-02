@@ -133,23 +133,40 @@ This needs more from the farm than Render (Remote):
 
 - The worker that runs the submission job must be able to submit Deadline jobs
   itself, with the same Deadline Service settings as an artist's editor.
-- The render jobs are submitted by the worker's editor, which has no Perforce
-  connection. They carry no Perforce changelist or shelf, so workers render
-  whatever files their copy of the project has. Submitting from Perforce,
-  below, only applies to Render (Remote).
+- The render jobs are submitted by the worker's editor, which usually has no
+  Perforce connection. They then carry no Perforce changelist, so workers
+  render whatever files their copy of the project has. When that editor does
+  use Perforce, the jobs carry its workspace's changelist. Files open in your
+  workspace are never shelved this way, so submit them first.
 
 Submitting from Perforce
 ------------------------
 
-When the editor uses Perforce, a Render (Remote) job also names the Perforce
+The submitter reads the workspace with the ``p4`` command line client, so it
+needs to be installed on the artist's machine, not only Unreal's Perforce
+connection. When the editor uses Perforce, a Render (Remote) job also names the Perforce
 server, the stream or depot path and the changelist your workspace has synced,
 and the executable and project file are given relative to the workspace.
 Workers render the files of that changelist, see the Perforce section of the
 Deadline plugin's user guide.
 
+When the editor uses Perforce but can't read the workspace, for example because
+the ``p4`` command line client is missing or your login has expired, the
+submitter asks whether to submit without Perforce. Workers then render the
+files at the job's paths instead of a changelist.
+
 Files you have open but not submitted are not in that changelist. The submitter
 lists them and asks whether to shelve them, so the workers render them too.
-Your files stay open in your own changelists. When rendering from a shared copy
+It also lists files in the project that changed without being opened, such as
+assets saved after **Make Writable** and new files that aren't added yet, and
+opens those for edit or add before shelving. Folders that Unreal fills itself,
+like *Saved* and *Intermediate*, are left out. Workspaces with the
+``allwrite`` option are not checked for such files, since all their files are
+writable.
+Your files stay open in your own changelists. Each shelve leaves a new pending
+changelist with the shelved files in your workspace, named "Shelved for a
+Deadline render of changelist ...". Delete it once the render is done, with
+``p4 shelve -d -c <changelist>`` and ``p4 change -d <changelist>``, or in P4V. When rendering from a shared copy
 of the project, shelved files are not possible, so submit them first.
 
 Demo

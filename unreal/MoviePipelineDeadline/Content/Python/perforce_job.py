@@ -19,6 +19,8 @@ SETTINGS_SECTION = "PerforceSourceControl.PerforceSourceControlSettings"
 PLATFORM_EDITOR = {"win32": "WindowsEditor", "darwin": "MacEditor"}.get(
     sys.platform, "LinuxEditor"
 )
+# Project folders that Unreal and IDEs fill, which are never in Perforce
+GENERATED_FOLDERS = {"Binaries", "DerivedDataCache", "Intermediate", "Saved", ".git", ".idea", ".vs"}
 
 
 def read_editor_settings():
@@ -79,24 +81,68 @@ class PerforceState:
         self.client = client
         spec = self.tagged("client", "-o")[0]
         self.stream = spec.get("Stream", "")
-        # Workers map the stream, or the depot path of the first mapping, to
-        # their workspace root. Paths sent to them are relative to the local
-        # folder that this mapping uses here, such as <root>/game for
+        # Workers map the whole stream, or the depot path of the first
+        # mapping, to their workspace root. Paths sent to them are relative
+        # to the local folder of the same, such as <root>/game for
         # //depot/game/... //client/game/...
-        depot_side, client_side = shlex.split(spec.get("View0", "")) or ("", "")
-        self.depot_path = "" if self.stream else depot_side.rstrip(".").rstrip("/")
-        local = client_side[len(f"//{spec['Client']}/"):].rstrip(".").rstrip("/")
+        self.depot_path = ""
+        local = ""
+        if not self.stream:
+            depot_side, client_side = shlex.split(spec.get("View0", "")) or ("", "")
+            self.depot_path = depot_side.rstrip(".").rstrip("/")
+            local = client_side[len(f"//{spec['Client']}/"):].rstrip(".").rstrip("/")
         self.root = os.path.normpath(os.path.join(spec["Root"], local))
         changes = self.tagged("changes", "-m1", "-s", "submitted", f"//{self.client}/...#have")
         self.changelist = changes[0]["change"] if changes else ""
         self.opened_files = self.tagged("opened", "-C", self.client)
+        # With allwrite every file is writable, so writable files say nothing
+        self.unopened_files = [] if "allwrite" in spec.get("Options", "").split() else self.find_unopened_files()
 
-    def run(self, *args, input_text=None):
+    def find_unopened_files(self):
+        """
+        Finds files in the project that changed without being opened
+
+        Unreal's Make Writable saves assets without opening them in Perforce,
+        and new files may not be added yet. Both are writable files that
+        Perforce doesn't have, which p4 reconcile finds without changing
+        anything.
+
+        :return: list of dicts with the depotFile and action of each file
+        """
+        project = os.path.normpath(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()))
+        writable = []
+        for folder, folders, files in os.walk(project):
+            folders[:] = [name for name in folders if name not in GENERATED_FOLDERS]
+            writable += [
+                path for path in (os.path.join(folder, name) for name in files) if os.access(path, os.W_OK)
+            ]
+        if not writable:
+            return []
+        # Files outside the workspace fail the command, but the others are
+        # still listed
+        output = self.run("-x", "-", "-ztag", "reconcile", "-n", "-e", "-a", input_text="\n".join(writable), check=False)
+        return [record for record in parse_tagged(output) if "action" in record]
+
+    def open_unopened_files(self):
+        """
+        Opens the files that find_unopened_files() found for edit or add
+        """
+        if not self.unopened_files:
+            return
+        self.run(
+            "-x", "-", "reconcile", "-e", "-a",
+            input_text="\n".join(record["depotFile"] for record in self.unopened_files),
+        )
+        self.opened_files = self.tagged("opened", "-C", self.client)
+        self.unopened_files = []
+
+    def run(self, *args, input_text=None, check=True):
         """
         Runs a p4 command in the editor's workspace
 
         :param args: p4 command and its arguments
         :param str input_text: Text to send to the command's input
+        :param bool check: Raise when the command fails
         :return: The command's output
         """
         command = ["p4"]
@@ -104,11 +150,13 @@ class PerforceState:
             if value:
                 command += [flag, value]
         command += list(args)
+        # Like perforce_sync.run_p4 on the workers: UTF-8 file names, and any
+        # other bytes kept as they are
         result = subprocess.run(
-            command, input=input_text, capture_output=True, text=True,
+            command, input=input_text, capture_output=True, encoding="utf-8", errors="surrogateescape",
             cwd=unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir()),
         )
-        if result.returncode != 0:
+        if check and result.returncode != 0:
             raise RuntimeError(f"`{' '.join(command)}` failed: {(result.stderr or result.stdout).strip()}")
         return result.stdout
 
@@ -129,10 +177,16 @@ class PerforceState:
         :return: `{ProjectRoot}/...` for paths that workers sync, else the path
         """
         full_path = os.path.normpath(os.path.abspath(path))
-        if os.path.normcase(full_path).startswith(os.path.normcase(self.root) + os.sep):
-            relative = os.path.relpath(full_path, self.root).replace("\\", "/")
-            return f"{{ProjectRoot}}/{relative}"
-        return path
+        try:
+            relative = os.path.relpath(full_path, self.root)
+        except ValueError:
+            # A path on another Windows drive than the workspace
+            return path
+        # A workspace rooted at a drive, like D:, is a prefix of everything
+        # on that drive, so compare the relative path instead of a prefix
+        if relative == os.curdir or relative.split(os.sep)[0] == os.pardir:
+            return path
+        return "{ProjectRoot}/" + relative.replace("\\", "/")
 
     def shelve_opened_files(self, description):
         """
@@ -153,12 +207,20 @@ class PerforceState:
             files_by_change.setdefault(opened.get("change", "default"), []).append(opened["depotFile"])
         all_files = [path for paths in files_by_change.values() for path in paths]
 
-        self.run("reopen", "-c", changelist, *all_files)
+        # The file lists go through standard input (-x -), since hundreds of
+        # depot paths are longer than a Windows command line allows
         try:
-            self.run("shelve", "-c", changelist)
-        finally:
-            for change, paths in files_by_change.items():
-                self.run("reopen", "-c", change, *paths)
+            self.run("-x", "-", "reopen", "-c", changelist, input_text="\n".join(all_files))
+            try:
+                self.run("shelve", "-c", changelist)
+            finally:
+                for change, paths in files_by_change.items():
+                    self.run("-x", "-", "reopen", "-c", change, input_text="\n".join(paths))
+        except Exception:
+            # The files are back in their own changelists, so this one is
+            # empty and only clutters the artist's workspace
+            self.run("change", "-d", changelist)
+            raise
         return changelist
 
     def plugin_info(self, plugin_info, shelved_changelist=""):
@@ -185,6 +247,8 @@ def get_perforce_state():
     Returns the Perforce workspace of the editor when it uses Perforce
 
     :return: PerforceState, or None when the editor doesn't use Perforce
+    :raises RuntimeError: When the editor uses Perforce, but its workspace
+        can't be read or has nothing synced
     """
     if unreal.SourceControl.current_provider() != "Perforce":
         return None
@@ -193,10 +257,8 @@ def get_perforce_state():
     try:
         state = PerforceState(settings.get("port", ""), settings.get("user", ""), settings.get("client", ""))
     except Exception as err:
-        unreal.log_warning(f"Could not read the Perforce workspace, submitting without it: {err}")
-        return None
+        raise RuntimeError(f"Could not read the Perforce workspace: {err}") from err
 
     if not state.changelist:
-        unreal.log_warning("The Perforce workspace has no submitted files synced, submitting without it.")
-        return None
+        raise RuntimeError("The Perforce workspace has no submitted files synced.")
     return state

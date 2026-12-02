@@ -470,8 +470,7 @@ class MRQRender(BaseRPC):
 
         :param job: Movie pipeline executor job
         """
-        is_using_graph = getattr(job, "is_using_graph_configuration", None)
-        if not is_using_graph or not is_using_graph():
+        if not job.is_using_graph_configuration():
             return
 
         # Reporting the output must never fail the render
