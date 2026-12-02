@@ -17,6 +17,48 @@ import perforce_job
 from mrq_cli_modes import utils
 
 
+def remove_local_arguments(arguments):
+    """
+    Removes arguments that only make sense for the submitting editor
+
+    Editors are often started with -execcmds for local scripts, which should
+    not run on the farm. Start commands for renders go through the MRQ
+    settings instead. An editor that submits from a command prompt, with
+    -run=pythonscript -script=..., would submit the job again on the worker,
+    and its -nullrhi would leave the worker without a renderer.
+
+    :param str arguments: Command line arguments
+    :return: The arguments without -execcmds, -run, -script and -nullrhi
+    """
+    value = r"""=("[^"]*"|'[^']*'|\S+)"""
+    return re.sub(
+        rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
+    )
+
+
+def fill_empty_paths(plugin_info):
+    """
+    Fills in an empty Executable and ProjectFile in a job's plugin info
+
+    A preset can leave them empty, so the same preset works for everyone.
+    Those jobs use the editor and project of the user who submits them,
+    like a new preset does.
+
+    :param dict plugin_info: The job's plugin info, changed in place
+    :raises RuntimeError: When there is no value to fill in
+    """
+    default_plugin_info = (
+        unreal.get_default_object(unreal.DeadlineJobPreset)
+        .get_editor_property("job_preset_struct")
+        .get_editor_property("plugin_info")
+    )
+    for key in ("Executable", "ProjectFile"):
+        if not plugin_info.get(key):
+            plugin_info[key] = default_plugin_info.get(key, "")
+        if not plugin_info[key]:
+            raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
+
+
 @unreal.uclass()
 class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
     """
@@ -120,18 +162,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         )
         inherited_cmds = in_process_executor_settings.inherited_command_line_arguments
 
-        # Sanitize the commandline by removing any execcmds that may
-        # have passed through the commandline.
-        # We remove the execcmds because, in some cases, users may execute a
-        # script that is local to their editor build for some automated
-        # workflow but this is not ideal on the farm. We will expect all
-        # custom startup commands for rendering to go through the `Start
-        # Command` in the MRQ settings.
-        inherited_cmds = re.sub(
-            ".*(?P<cmds>-execcmds=[\s\S]+[\'\"])",
-            "",
-            inherited_cmds
-        )
+        # Leave out what only the submitting editor needs, like its own scripts
+        inherited_cmds = remove_local_arguments(inherited_cmds)
 
         command_args.extend(inherited_cmds.split(" "))
         command_args.extend(
@@ -378,19 +410,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # A preset can leave the executable and project empty, so the same
-        # preset works for everyone. Those jobs use the editor and project of
-        # the user who submits them, like a new preset does.
-        default_plugin_info = (
-            unreal.get_default_object(unreal.DeadlineJobPreset)
-            .get_editor_property("job_preset_struct")
-            .get_editor_property("plugin_info")
-        )
-        for key in ("Executable", "ProjectFile"):
-            if not plugin_info.get(key):
-                plugin_info[key] = default_plugin_info.get(key, "")
-            if not plugin_info[key]:
-                raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
+        fill_empty_paths(plugin_info)
 
         # Workers sync their own workspace to the editor's changelist
         if perforce:
@@ -425,36 +445,56 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             manifest_path
         )
 
-        # Loop through our settings in the job and let them modify the command
-        # line arguments/params.
-        new_job.get_configuration().initialize_transient_settings()
-        # Look for our Game Override setting to pull the game mode to start
-        # with. We start with this game mode even on a blank map to override
-        # the project default from kicking in.
-        game_override_class = None
-
-        out_url_params = []
-        out_command_line_args = []
-        out_device_profile_cvars = []
-        out_exec_cmds = []
-        for setting in new_job.get_configuration().get_all_settings():
-
-            out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
+        # Let the job's settings add to the command line, like Movie Render
+        # Queue's own new process executor. The plugin's C++ library also
+        # covers graph and Basic jobs, whose Globals nodes add the arguments.
+        # Without it (plugin binaries older than the Python), only classic
+        # settings add them.
+        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
+        if library:
+            (
                 out_url_params,
                 out_command_line_args,
                 out_device_profile_cvars,
                 out_exec_cmds,
-            )
-
-            # Set the game override
-            if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                # Unreal Engine 5.5 deprecated game_mode_override, which is
-                # always None since then, in favour of soft_game_mode_override.
-                game_override_class = (
-                    setting.soft_game_mode_override
-                    if hasattr(setting, "soft_game_mode_override")
-                    else setting.game_mode_override
+                error,
+            ) = library.get_new_process_arguments(new_job)
+            if error:
+                raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
+        else:
+            out_url_params = []
+            out_command_line_args = []
+            out_device_profile_cvars = []
+            out_exec_cmds = []
+            new_job.get_configuration().initialize_transient_settings()
+            for setting in new_job.get_configuration().get_all_settings():
+                out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
+                    out_url_params,
+                    out_command_line_args,
+                    out_device_profile_cvars,
+                    out_exec_cmds,
                 )
+        out_url_params = list(out_url_params)
+        out_command_line_args = list(out_command_line_args)
+        out_device_profile_cvars = list(out_device_profile_cvars)
+        out_exec_cmds = list(out_exec_cmds)
+
+        # Look for our Game Override setting to pull the game mode to start
+        # with. We start with this game mode even on a blank map to override
+        # the project default from kicking in. Graph jobs boot the movie
+        # pipeline game mode like Unreal's own executor does, and get their
+        # graph's game mode when the render loads the map.
+        game_override_class = None
+        if not new_job.is_using_graph_configuration():
+            for setting in new_job.get_configuration().get_all_settings():
+                if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
+                    # Unreal Engine 5.5 deprecated game_mode_override, which is
+                    # always None since then, in favour of soft_game_mode_override.
+                    game_override_class = (
+                        setting.soft_game_mode_override
+                        if hasattr(setting, "soft_game_mode_override")
+                        else setting.game_mode_override
+                    )
 
         # Jobs without a game override setting, or with its game mode cleared,
         # boot into the movie pipeline game mode like Unreal's own executor.

@@ -93,6 +93,13 @@ Global Output Settings node in front of the graph's output and the file name
 format on every file output node, in memory only, so the graph asset itself is
 not changed.
 
+The settings of a job can add to Unreal's command line on the worker, for
+example the scalability and texture streaming of the game overrides. For a
+graph, the nodes on the Globals branch add them, like they do for a local render
+in a new process. This needs plugin binaries built from this version of the
+plugin, see :doc:`/source/unreal/01-setup`. With older binaries, graph jobs render
+without these arguments.
+
 Jobs in the queue that are plain Movie Render Queue jobs, added before the
 project used the Deadline executor job, have no **Deadline** settings. They are
 submitted with the project's default preset, or with an empty preset when the
@@ -101,7 +108,8 @@ again to get the Deadline settings.
 
 A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
 Jobs then use the editor and project of the user who submits them, so one
-preset works for everyone, whatever their install path.
+preset works for everyone, whatever their install path. This works the same for
+Submit Movie Render Queue Asset, below.
 
 Submit Movie Render Queue Asset
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
