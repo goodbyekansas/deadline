@@ -14,6 +14,7 @@ from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
 from deadline_utils import get_deadline_info_from_preset
 import perforce_job
+from mrq_cli_modes import utils
 
 
 @unreal.uclass()
@@ -302,11 +303,30 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         :returns: Deadline Job ID
         :rtype: str
         """
+        # Each job adds its own arguments, so the list shared by all jobs in
+        # the queue is copied
+        command_args = list(command_args)
 
         # Get the Job Info and plugin Info
-        # If we have a preset set on the job, get the deadline submission details
         try:
-            job_info, plugin_info = get_deadline_info_from_preset(job_preset_struct=job.get_deadline_job_preset_struct_with_overrides())
+            if hasattr(job, "batch_name"):
+                batch_name = job.batch_name
+                job_info, plugin_info = get_deadline_info_from_preset(
+                    job_preset_struct=job.get_deadline_job_preset_struct_with_overrides()
+                )
+            else:
+                # Plain jobs take the preset the command line gave them once,
+                # else the project's, else an empty one that uses the
+                # submitter's editor and project
+                batch_name, job_preset = utils.remote_job_settings.pop(job.get_path_name(), ("", None))
+                job_preset = (
+                    job_preset
+                    or unreal.get_default_object(unreal.MoviePipelineDeadlineSettings).default_job_preset
+                    or unreal.get_default_object(unreal.DeadlineJobPreset)
+                )
+                preset_name = "an empty preset" if job_preset.get_name().startswith("Default__") else f"`{job_preset.get_name()}`"
+                unreal.log_warning(f"`{job.job_name}` is not a Deadline job, it is submitted with {preset_name}.")
+                job_info, plugin_info = get_deadline_info_from_preset(job_preset=job_preset)
 
         # Fail the submission if any errors occur
         except Exception as err:
@@ -334,8 +354,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             plugin_info.update(perforce.plugin_info(plugin_info, shelved_changelist))
 
         # Update the job info with overrides from the UI
-        if job.batch_name:
-            job_info["BatchName"] = job.batch_name
+        if batch_name:
+            job_info["BatchName"] = batch_name
 
         if hasattr(job, "comment") and not job_info.get("Comment"):
             job_info["Comment"] = job.comment

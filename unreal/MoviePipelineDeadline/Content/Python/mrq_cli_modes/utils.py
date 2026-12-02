@@ -19,6 +19,11 @@ movie_pipeline_queue = pipeline_subsystem.get_queue()
 
 pipeline_executor = None
 
+# Batch name and job preset for jobs that are plain MoviePipelineExecutorJobs,
+# keyed by the job's path name. Queue assets made before the project used the
+# Deadline executor job hold such jobs, which have nowhere to store them.
+remote_job_settings = {}
+
 
 def get_executor_instance(is_remote):
     """
@@ -216,12 +221,17 @@ def setup_remote_render_jobs(batch_name, job_preset, render_jobs):
                 jobs="\n".join(unset_job_properties))
         )
 
+    preset = get_asset_data(job_preset, "DeadlineJobPreset").get_asset() if job_preset else None
     for render_job in render_jobs:
-        render_job.batch_name = batch_name
-        render_job.job_preset = get_asset_data(
-            job_preset,
-            "DeadlineJobPreset"
-        ).get_asset()
+        if hasattr(render_job, "batch_name"):
+            render_job.batch_name = batch_name
+            render_job.job_preset = preset
+        else:
+            unreal.log_warning(
+                f"`{render_job.job_name}` is not a Deadline job, it is submitted "
+                f"with the batch name and job preset of the command line."
+            )
+            remote_job_settings[render_job.get_path_name()] = (batch_name, preset)
 
 
 def set_job_state(job, enable=False):

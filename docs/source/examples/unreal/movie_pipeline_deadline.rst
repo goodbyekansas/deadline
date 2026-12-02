@@ -93,6 +93,12 @@ Global Output Settings node in front of the graph's output and the file name
 format on every file output node, in memory only, so the graph asset itself is
 not changed.
 
+Jobs in the queue that are plain Movie Render Queue jobs, added before the
+project used the Deadline executor job, have no **Deadline** settings. They are
+submitted with the project's default preset, or with an empty preset when the
+project has none, and get no output overrides. Add the sequence to the queue
+again to get the Deadline settings.
+
 A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
 Jobs then use the editor and project of the user who submits them, so one
 preset works for everyone, whatever their install path.
@@ -111,6 +117,10 @@ Submit Movie Render Queue Asset
 
     .. note::
         For a detailed explanation on these settings, see the `Demo`_ video below.
+
+Plain Movie Render Queue jobs in the queue asset, see above, are submitted with
+the batch name and remote preset of the submission, so older queue assets don't
+need to be made again.
 
 In the Monitor you first see one job named after the queue asset, or after the
 submission preset's job name. Its command line contains
