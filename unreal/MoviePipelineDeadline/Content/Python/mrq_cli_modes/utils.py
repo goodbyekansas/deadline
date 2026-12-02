@@ -163,9 +163,10 @@ def get_asset_data(name_or_path, asset_class):
 
         unreal.log("Asset Registry load complete!")
 
+    # None when Unreal doesn't know the class
     assets = asset_registry.get_assets(
         unreal.ARFilter(class_names=[asset_class])
-    )
+    ) or []
 
     # This lookup could potentially be very slow
     for asset in assets:
@@ -241,30 +242,7 @@ def set_job_state(job, enable=False):
     :param job: MoviePipeline job to enable/disable
     :param bool enable: Flag to determine if a job should be or not
     """
-
-    if enable:
-        # Check for an enable attribute on the job and if not move along.
-        # Note: `Enabled` was added to MRQ that allows disabling all shots in
-        #  a job. This also enables backwards compatibility.
-        try:
-            if not job.enabled:
-                job.enabled = True
-        except AttributeError:
-            # Legacy implementations assumes the presence of a job means its
-            # enabled
-            return
-
-    try:
-        if job.enabled:
-            job.enabled = False
-    except AttributeError:
-        # If the attribute is not available, go through and disable all the
-        # associated shots. This behaves like a disabled job
-        for shot in job.shot_info:
-            unreal.log_warning(
-                f"Disabling shot `{shot.inner_name}` from current render job `{job.job_name}`"
-            )
-            shot.enabled = False
+    job.set_is_enabled(enable)
 
 
 def update_render_output(job, output_dir=None, output_filename=None):
@@ -272,7 +250,7 @@ def update_render_output(job, output_dir=None, output_filename=None):
     Updates that output directory and filename on a render job
 
     Jobs using a Movie Render Graph get them in the graph, see
-    update_graph_output.
+    update_graph_output, and jobs with a Basic configuration in that.
 
     :param job: MRQ job
     :param str output_dir: Output directory for renders
@@ -291,6 +269,14 @@ def update_render_output(job, output_dir=None, output_filename=None):
         update_graph_output(job.get_graph_preset(), output_dir, output_filename)
         return
 
+    if is_using_basic_configuration(job):
+        basic_config = job.get_basic_config()
+        if output_dir:
+            basic_config.output_directory = unreal.DirectoryPath(output_dir)
+        if output_filename:
+            basic_config.file_name_format = output_filename
+        return
+
     # Get the job output settings
     output_setting = job.get_configuration().find_setting_by_class(
         unreal.MoviePipelineOutputSetting
@@ -306,6 +292,17 @@ def update_render_output(job, output_dir=None, output_filename=None):
 
     if output_filename:
         output_setting.file_name_format = output_filename
+
+
+def is_using_basic_configuration(job):
+    """
+    Returns whether a job uses a Basic configuration, the default for new jobs
+    since Unreal Engine 5.8. Older engines don't have it.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :return: bool
+    """
+    return hasattr(job, "is_using_basic_configuration") and job.is_using_basic_configuration()
 
 
 # Global Output Settings nodes added by update_graph_output, by graph path
@@ -326,6 +323,14 @@ def update_graph_output(graph, output_dir=None, output_filename=None):
     :param str output_dir: Output directory for renders
     :param str output_filename: Output filename format
     """
+    # insert_before is new in Unreal Engine 5.8
+    if not hasattr(graph, "insert_before"):
+        unreal.log_warning(
+            "The output overrides of Movie Render Graph jobs need Unreal Engine 5.8 or newer. "
+            "The job renders to the output of its graph."
+        )
+        return
+
     if output_dir:
         # Reuse the node added for an earlier task of this job, unless the
         # graph was reloaded or the node removed since
@@ -377,6 +382,33 @@ def _graph_file_output_nodes(graph, visited):
     return nodes
 
 
+def enable_shots(job, shots):
+    """
+    Enables the given shots of a job and disables the others
+
+    A shot is found by its name or the name of its camera. Fails when one of
+    the shots isn't in the job, so a task doesn't finish without rendering
+    them, for example after the sequence changed since it was submitted.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :param list shots: Names of the shots to render
+    """
+    found = set()
+    for shot in job.shot_info:
+        names = {shot.inner_name, shot.outer_name} & set(shots)
+        shot.enabled = bool(names)
+        found |= names
+        if not names:
+            unreal.log_warning(f"Disabling shot `{shot.outer_name}` from current render job `{job.job_name}`")
+
+    missing = [shot for shot in shots if shot not in found]
+    if missing:
+        raise RuntimeError(
+            f"The shots {missing} are not in the job `{job.job_name}`. Was the sequence changed after the job was "
+            f"submitted? The job's shots are {[shot.outer_name for shot in job.shot_info]}."
+        )
+
+
 def update_queue(
     jobs=None,
     shots=None,
@@ -391,6 +423,19 @@ def update_queue(
     :param bool all_shots: Flag for rendering all shots
     :param str user: Render user
     """
+
+    # Fail instead of finishing without rendering a shot that isn't in the
+    # queue, for example after its sequence changed since it was submitted
+    if shots:
+        names = {
+            name
+            for job in movie_pipeline_queue.get_jobs()
+            for shot in job.shot_info
+            for name in (shot.inner_name, shot.outer_name)
+        }
+        missing = [shot for shot in shots if shot not in names]
+        if missing:
+            raise RuntimeError(f"The shots {missing} are not in the queue. Was it changed after the job was submitted?")
 
     # Iterate over all the jobs and make sure the jobs we want to
     # render are enabled.

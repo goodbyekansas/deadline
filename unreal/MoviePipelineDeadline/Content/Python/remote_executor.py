@@ -17,6 +17,48 @@ import perforce_job
 from mrq_cli_modes import utils
 
 
+def remove_local_arguments(arguments):
+    """
+    Removes arguments that only make sense for the submitting editor
+
+    Editors are often started with -execcmds for local scripts, which should
+    not run on the farm. Start commands for renders go through the MRQ
+    settings instead. An editor that submits from a command prompt, with
+    -run=pythonscript -script=..., would submit the job again on the worker,
+    and its -nullrhi would leave the worker without a renderer.
+
+    :param str arguments: Command line arguments
+    :return: The arguments without -execcmds, -run, -script and -nullrhi
+    """
+    value = r"""=("[^"]*"|'[^']*'|\S+)"""
+    return re.sub(
+        rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
+    )
+
+
+def fill_empty_paths(plugin_info):
+    """
+    Fills in an empty Executable and ProjectFile in a job's plugin info
+
+    A preset can leave them empty, so the same preset works for everyone.
+    Those jobs use the editor and project of the user who submits them,
+    like a new preset does.
+
+    :param dict plugin_info: The job's plugin info, changed in place
+    :raises RuntimeError: When there is no value to fill in
+    """
+    default_plugin_info = (
+        unreal.get_default_object(unreal.DeadlineJobPreset)
+        .get_editor_property("job_preset_struct")
+        .get_editor_property("plugin_info")
+    )
+    for key in ("Executable", "ProjectFile"):
+        if not plugin_info.get(key):
+            plugin_info[key] = default_plugin_info.get(key, "")
+        if not plugin_info[key]:
+            raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
+
+
 @unreal.uclass()
 class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
     """
@@ -120,18 +162,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         )
         inherited_cmds = in_process_executor_settings.inherited_command_line_arguments
 
-        # Sanitize the commandline by removing any execcmds that may
-        # have passed through the commandline.
-        # We remove the execcmds because, in some cases, users may execute a
-        # script that is local to their editor build for some automated
-        # workflow but this is not ideal on the farm. We will expect all
-        # custom startup commands for rendering to go through the `Start
-        # Command` in the MRQ settings.
-        inherited_cmds = re.sub(
-            ".*(?P<cmds>-execcmds=[\s\S]+[\'\"])",
-            "",
-            inherited_cmds
-        )
+        # Leave out what only the submitting editor needs, like its own scripts
+        inherited_cmds = remove_local_arguments(inherited_cmds)
 
         command_args.extend(inherited_cmds.split(" "))
         command_args.extend(
@@ -173,7 +205,12 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             self.on_executor_finished_impl()
             return
 
+        skipped = []
         for job in self.pipeline_queue.get_jobs():
+            # Unchecked jobs are left out, like Movie Render Queue's own executor does
+            if not job.is_enabled():
+                unreal.log(f"Skipping `{job.job_name}`, which is disabled")
+                continue
 
             unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
 
@@ -204,27 +241,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 return
 
             if not deadline_job_id:
-                message = (
-                    f"A problem occurred submitting `{job.job_name}`. "
-                    f"Either the job doesn't have any data to submit, "
-                    f"or an error occurred getting the Deadline JobID. "
-                    f"This job status would not be reflected in the UI. "
-                    f"Check the logs for more details."
-                )
-                unreal.log_warning(message)
-                unreal.EditorDialog.show_message(
-                    "Submission Result", message, unreal.AppMsgType.OK
-                )
-                return
+                # A job without enabled shots. The other jobs are still submitted.
+                unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
+                skipped.append(job.job_name)
+                continue
 
-            else:
-                unreal.log(f"Deadline JobId: {deadline_job_id}")
-                self.job_ids.append(deadline_job_id)
+            unreal.log(f"Deadline JobId: {deadline_job_id}")
+            self.job_ids.append(deadline_job_id)
 
-                # Store the Deadline JobId in our job (the one that exists in
-                # the queue, not the duplicate) so we can match up Movie
-                # Pipeline jobs with status updates from Deadline.
-                job.user_data = deadline_job_id
+            # Store the Deadline JobId in our job (the one that exists in
+            # the queue, not the duplicate) so we can match up Movie
+            # Pipeline jobs with status updates from Deadline.
+            job.user_data = deadline_job_id
 
         # Now that we've sent a job to Deadline, we're going to request a status
         # update on them so that they transition from "Ready" to "Queued" or
@@ -235,6 +263,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             f"Successfully submitted {len(self.job_ids)} jobs to Deadline. JobIds: {', '.join(self.job_ids)}. "
             f"\nPlease use Deadline Monitor to track render job statuses"
         )
+        if skipped:
+            message += f"\nNot submitted, since no shots are enabled: {', '.join(skipped)}"
         unreal.log(message)
         self._warn_unused_shelf(shelved_changelist)
 
@@ -378,19 +408,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # A preset can leave the executable and project empty, so the same
-        # preset works for everyone. Those jobs use the editor and project of
-        # the user who submits them, like a new preset does.
-        default_plugin_info = (
-            unreal.get_default_object(unreal.DeadlineJobPreset)
-            .get_editor_property("job_preset_struct")
-            .get_editor_property("plugin_info")
-        )
-        for key in ("Executable", "ProjectFile"):
-            if not plugin_info.get(key):
-                plugin_info[key] = default_plugin_info.get(key, "")
-            if not plugin_info[key]:
-                raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
+        fill_empty_paths(plugin_info)
 
         # Workers sync their own workspace to the editor's changelist
         if perforce:
@@ -425,36 +443,56 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             manifest_path
         )
 
-        # Loop through our settings in the job and let them modify the command
-        # line arguments/params.
-        new_job.get_configuration().initialize_transient_settings()
-        # Look for our Game Override setting to pull the game mode to start
-        # with. We start with this game mode even on a blank map to override
-        # the project default from kicking in.
-        game_override_class = None
-
-        out_url_params = []
-        out_command_line_args = []
-        out_device_profile_cvars = []
-        out_exec_cmds = []
-        for setting in new_job.get_configuration().get_all_settings():
-
-            out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
+        # Let the job's settings add to the command line, like Movie Render
+        # Queue's own new process executor. The plugin's C++ library also
+        # covers graph and Basic jobs, whose Globals nodes add the arguments.
+        # Without it (plugin binaries older than the Python), only classic
+        # settings add them.
+        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
+        if library:
+            (
                 out_url_params,
                 out_command_line_args,
                 out_device_profile_cvars,
                 out_exec_cmds,
-            )
-
-            # Set the game override
-            if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                # Unreal Engine 5.5 deprecated game_mode_override, which is
-                # always None since then, in favour of soft_game_mode_override.
-                game_override_class = (
-                    setting.soft_game_mode_override
-                    if hasattr(setting, "soft_game_mode_override")
-                    else setting.game_mode_override
+                error,
+            ) = library.get_new_process_arguments(new_job)
+            if error:
+                raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
+        else:
+            out_url_params = []
+            out_command_line_args = []
+            out_device_profile_cvars = []
+            out_exec_cmds = []
+            new_job.get_configuration().initialize_transient_settings()
+            for setting in new_job.get_configuration().get_all_settings():
+                out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
+                    out_url_params,
+                    out_command_line_args,
+                    out_device_profile_cvars,
+                    out_exec_cmds,
                 )
+        out_url_params = list(out_url_params)
+        out_command_line_args = list(out_command_line_args)
+        out_device_profile_cvars = list(out_device_profile_cvars)
+        out_exec_cmds = list(out_exec_cmds)
+
+        # Look for our Game Override setting to pull the game mode to start
+        # with. We start with this game mode even on a blank map to override
+        # the project default from kicking in. Graph and Basic jobs boot the
+        # movie pipeline game mode like Unreal's own executor does, and get
+        # their graph's game mode when the render loads the map.
+        game_override_class = None
+        if not (new_job.is_using_graph_configuration() or utils.is_using_basic_configuration(new_job)):
+            for setting in new_job.get_configuration().get_all_settings():
+                if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
+                    # Unreal Engine 5.5 deprecated game_mode_override, which is
+                    # always None since then, in favour of soft_game_mode_override.
+                    game_override_class = (
+                        setting.soft_game_mode_override
+                        if hasattr(setting, "soft_game_mode_override")
+                        else setting.game_mode_override
+                    )
 
         # Jobs without a game override setting, or with its game mode cleared,
         # boot into the movie pipeline game mode like Unreal's own executor.
@@ -508,18 +546,16 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             unreal.log_warning("No shots enabled in shot mask, not submitting.")
             return
 
-        # Divide the job to render by the chunk size
-        # i.e {"O": "my_new_shot"} or {"0", "shot_1,shot_2,shot_4"}
+        # Each task renders Chunk Size shots, keyed by task id, i.e
+        # {"0": "shot_1,shot_2", "1": "shot_3"}. Deadline makes one task per
+        # "frame", so the chunking is done here and Deadline's is turned off.
         chunk_size = int(job_info.get("ChunkSize", 1))
         shots = {}
-        frame_list = []
         for index in range(0, len(shots_to_render), chunk_size):
+            shots[str(len(shots))] = ",".join(shots_to_render[index : index + chunk_size])
 
-            shots[str(index)] = ",".join(shots_to_render[index : index + chunk_size])
-
-            frame_list.append(str(index))
-
-        job_info["Frames"] = ",".join(frame_list)
+        job_info["Frames"] = f"0-{len(shots) - 1}"
+        job_info["ChunkSize"] = "1"
 
         # Get the current index of the ExtraInfoKeyValue pair, we will
         # increment the index, so we do not stomp other settings

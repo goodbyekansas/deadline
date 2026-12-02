@@ -114,7 +114,7 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options")
 	FString Frames = TEXT("0");
 
-	/** Specifies how many frames to render per task. */
+	/** Specifies how many frames to render per task. Movie Render Queue jobs render this many shots per task. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", meta = (ClampMin = 1))
 	int32 ChunkSize = 1;
 
