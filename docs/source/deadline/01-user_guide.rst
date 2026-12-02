@@ -159,10 +159,10 @@ All the available options on the Unreal Engine plugin are listed below:
 
     [LoggingDirectory]
     Type=string
-    Label=Command Line Arguments
+    Label=Logging Directory
     Category=Executable
     Index=2
-    Description=What command line arguments should be passed to the executable?
+    Description=Folder for Unreal's log, with a subfolder per job and a file per worker. Empty writes it to the task log.
     Required=false
     DisableIfBlank=false
 

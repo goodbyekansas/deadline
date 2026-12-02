@@ -481,6 +481,29 @@ class UnrealEnginePlugin(DeadlinePlugin):
             return startup_dir.replace("\\", "/")
 
 
+def redirect_to_logging_directory(process, deadline_plugin):
+    """
+    Writes Unreal's output to the job's Logging Directory, when it has one
+
+    :param process: ManagedProcess running Unreal
+    :param deadline_plugin: The plugin instance
+    """
+    logs_dir = deadline_plugin.GetPluginInfoEntryWithDefault("LoggingDirectory", "")
+    if not logs_dir:
+        return
+
+    # One folder per job, with one log per worker and start. The job ID and
+    # this time format are valid file names on every platform.
+    log_file_dir = os.path.join(RepositoryUtils.CheckPathMapping(logs_dir), deadline_plugin.GetJob().JobId)
+    os.makedirs(log_file_dir, exist_ok=True)
+
+    # If a log directory is specified, this may redirect stdout to the log
+    # file instead. This is a builtin Deadline behavior
+    process.RedirectStdoutToFile(
+        os.path.join(log_file_dir, f"{deadline_plugin._worker_name()}_{datetime.now():%Y-%m-%d_%H-%M-%S}.log")
+    )
+
+
 class UnrealErrorHandler:
     """
     Fails the task on Python errors in Unreal's output
@@ -609,30 +632,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
             "Warning:.*"
         ).HandleCallback += self._handle_stdout_warning
 
-        logs_dir = self._deadline_plugin.GetPluginInfoEntryWithDefault(
-            "LoggingDirectory", ""
-        )
-
-        if logs_dir:
-
-            job = self._deadline_plugin.GetJob()
-
-            log_file_dir = os.path.join(
-                job.JobName,
-                f"{job.JobSubmitDateTime.ToUniversalTime()}".replace(" ", "-"),
-            )
-
-            if not os.path.exists(log_file_dir):
-                os.makedirs(log_file_dir)
-
-            # If a log directory is specified, this may redirect stdout to the
-            # log file instead. This is a builtin Deadline behavior
-            self.RedirectStdoutToFile(
-                os.path.join(
-                    log_file_dir,
-                    f"{self._deadline_plugin.GetSlaveName()}_{datetime.now()}.log".replace(" ", "-")
-                )
-            )
+        redirect_to_logging_directory(self, self._deadline_plugin)
 
     # Callback for when a line of stdout contains a WARNING message.
     def _handle_stdout_warning(self):
@@ -883,6 +883,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
             ".*Progress: (\d+)%.*"
         ).HandleCallback += self._handle_progress
         self._deadline_plugin.error_handler.add_handlers(self)
+        redirect_to_logging_directory(self, self._deadline_plugin)
 
         # Get the current frames for the task
         current_task_frames = self._deadline_plugin.GetCurrentTask().TaskFrameString
