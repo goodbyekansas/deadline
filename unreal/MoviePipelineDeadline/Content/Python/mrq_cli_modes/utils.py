@@ -163,9 +163,10 @@ def get_asset_data(name_or_path, asset_class):
 
         unreal.log("Asset Registry load complete!")
 
+    # None when Unreal doesn't know the class
     assets = asset_registry.get_assets(
         unreal.ARFilter(class_names=[asset_class])
-    )
+    ) or []
 
     # This lookup could potentially be very slow
     for asset in assets:

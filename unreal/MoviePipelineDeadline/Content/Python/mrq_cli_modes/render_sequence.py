@@ -36,7 +36,7 @@ def setup_sequence_parser(subparser):
     subparser.add_argument(
         "mrq_preset",
         type=str,
-        help="The MRQ preset used to render the current job.",
+        help="The MRQ preset or Movie Render Graph used to render the current job.",
     )
 
     # Function to process arguments
@@ -62,7 +62,7 @@ def render_current_sequence(
 
     :param str sequence_name: Sequence to render
     :param str sequence_map: Map to load sequence
-    :param str mrq_preset: MRQ preset for rendering sequence
+    :param str mrq_preset: MRQ preset or Movie Render Graph for rendering sequence
     :param str user: Render user
     :param list shots: Shots to render
     :param bool is_remote: Flag to determine if the job should be executed remotely
@@ -103,13 +103,18 @@ def render_current_sequence(
     unreal.log(f"Setting the job map to `{map_data_asset.asset_name}`")
     render_job.map = map_data_asset.to_soft_object_path()
 
-    mrq_preset_data_asset = get_asset_data(
-        mrq_preset, "MoviePipelineMasterConfig"
-    )
-    unreal.log(
-        f"Setting the movie pipeline preset to `{mrq_preset_data_asset.asset_name}`"
-    )
-    render_job.set_configuration(mrq_preset_data_asset.get_asset())
+    # The preset is a classic Movie Render Queue preset or a Movie Render Graph
+    try:
+        mrq_preset_data_asset = get_asset_data(mrq_preset, "MoviePipelinePrimaryConfig")
+    except RuntimeError:
+        mrq_preset_data_asset = get_asset_data(mrq_preset, "MovieGraphConfig")
+        unreal.log(f"Setting the movie render graph to `{mrq_preset_data_asset.asset_name}`")
+        render_job.set_graph_preset(mrq_preset_data_asset.get_asset())
+    else:
+        unreal.log(
+            f"Setting the movie pipeline preset to `{mrq_preset_data_asset.asset_name}`"
+        )
+        render_job.set_configuration(mrq_preset_data_asset.get_asset())
 
     # MRQ added the ability to enable and disable jobs. Check to see is a job
     # is disabled and enable it. The assumption is we want to render this

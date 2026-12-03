@@ -69,8 +69,8 @@ There are two ways to submit from the editor:
   This first submits a *submission job*. A worker runs it: it opens the project,
   loads the queue asset and submits the render jobs from there.
 
-Render (Remote) can also be run from a command line on your machine with
-``mrq_cli.py ... --remote``, see :ref:`mrq-cli` below.
+Render (Remote) can also be run from a command prompt on your machine, see
+`Rendering a level without opening it`_.
 
 Render (Remote)
 ~~~~~~~~~~~~~~~
@@ -110,6 +110,44 @@ A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
 Jobs then use the editor and project of the user who submits them, so one
 preset works for everyone, whatever their install path. This works the same for
 Submit Movie Render Queue Asset, below.
+
+Rendering a level without opening it
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every job in the queue has a **Map**, the level that the worker opens to render
+the sequence. Your editor never has to open that level, so you can submit
+levels that are too heavy for your machine.
+
+In the editor:
+
+#. Open a light level, for example an empty one from **File > New Level**. You
+   don't have to save it.
+#. In the Movie Render Queue, add the sequence with **+ Render**. The job gets
+   the open level as its map.
+#. Select the job and pick the level to render in **Map** in its details. This
+   doesn't open the level.
+#. Click **Render (Remote)**. Don't click **Render (Local)** or open the
+   sequence in Sequencer, since both open the level.
+
+From a command prompt, without opening the editor window:
+
+.. code-block:: bat
+
+    "D:\UnrealEngine\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "D:\Projects\MyGame\MyGame.uproject" -run=pythonscript -script="mrq_cli.py sequence MySequence MyLevel MyPreset --remote --batch_name MyBatch --deadline_job_preset MyDeadlinePreset" -unattended -nullrhi -nosplash -stdout
+
+This submits one Deadline job, like Render (Remote), and exits when it is
+submitted. The three names after ``sequence`` are the level sequence, the level
+to render and the Movie Render Queue preset or Movie Render Graph. Each can be
+an asset name or a path such as ``/Game/Cinematics/MySequence``. The preset or
+graph must be saved in the project: a command prompt editor doesn't find the
+engine's own assets, such as *DefaultRenderGraph*. Options go after the three
+names:
+
+* ``--batch_name`` (required): the Deadline batch name.
+* ``--deadline_job_preset`` (required): the Deadline job preset asset.
+* ``--shots``: render only these shots, for example ``--shots sh010 sh020``.
+* ``--output_override`` and ``--filename_override``: the output folder and file
+  name format, like the overrides in the job's details.
 
 Submit Movie Render Queue Asset
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
