@@ -242,30 +242,7 @@ def set_job_state(job, enable=False):
     :param job: MoviePipeline job to enable/disable
     :param bool enable: Flag to determine if a job should be or not
     """
-
-    if enable:
-        # Check for an enable attribute on the job and if not move along.
-        # Note: `Enabled` was added to MRQ that allows disabling all shots in
-        #  a job. This also enables backwards compatibility.
-        try:
-            if not job.enabled:
-                job.enabled = True
-        except AttributeError:
-            # Legacy implementations assumes the presence of a job means its
-            # enabled
-            return
-
-    try:
-        if job.enabled:
-            job.enabled = False
-    except AttributeError:
-        # If the attribute is not available, go through and disable all the
-        # associated shots. This behaves like a disabled job
-        for shot in job.shot_info:
-            unreal.log_warning(
-                f"Disabling shot `{shot.inner_name}` from current render job `{job.job_name}`"
-            )
-            shot.enabled = False
+    job.set_is_enabled(enable)
 
 
 def update_render_output(job, output_dir=None, output_filename=None):
@@ -378,6 +355,33 @@ def _graph_file_output_nodes(graph, visited):
     return nodes
 
 
+def enable_shots(job, shots):
+    """
+    Enables the given shots of a job and disables the others
+
+    A shot is found by its name or the name of its camera. Fails when one of
+    the shots isn't in the job, so a task doesn't finish without rendering
+    them, for example after the sequence changed since it was submitted.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :param list shots: Names of the shots to render
+    """
+    found = set()
+    for shot in job.shot_info:
+        names = {shot.inner_name, shot.outer_name} & set(shots)
+        shot.enabled = bool(names)
+        found |= names
+        if not names:
+            unreal.log_warning(f"Disabling shot `{shot.outer_name}` from current render job `{job.job_name}`")
+
+    missing = [shot for shot in shots if shot not in found]
+    if missing:
+        raise RuntimeError(
+            f"The shots {missing} are not in the job `{job.job_name}`. Was the sequence changed after the job was "
+            f"submitted? The job's shots are {[shot.outer_name for shot in job.shot_info]}."
+        )
+
+
 def update_queue(
     jobs=None,
     shots=None,
@@ -392,6 +396,19 @@ def update_queue(
     :param bool all_shots: Flag for rendering all shots
     :param str user: Render user
     """
+
+    # Fail instead of finishing without rendering a shot that isn't in the
+    # queue, for example after its sequence changed since it was submitted
+    if shots:
+        names = {
+            name
+            for job in movie_pipeline_queue.get_jobs()
+            for shot in job.shot_info
+            for name in (shot.inner_name, shot.outer_name)
+        }
+        missing = [shot for shot in shots if shot not in names]
+        if missing:
+            raise RuntimeError(f"The shots {missing} are not in the queue. Was it changed after the job was submitted?")
 
     # Iterate over all the jobs and make sure the jobs we want to
     # render are enabled.

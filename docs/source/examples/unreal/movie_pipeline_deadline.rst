@@ -84,7 +84,8 @@ Render (Remote)
 #. Click **Render (Remote)**.
 
 Each job in the queue becomes one Deadline job named after the MRQ job, with one
-task per shot. Workers report each shot's progress back to Deadline, and the
+task per shot. With a **Chunk Size** above 1 in the preset, each task renders that
+many shots instead. A task never renders part of a shot. Workers report each shot's progress back to Deadline, and the
 job's output folder can be opened from the Monitor.
 
 The output overrides work for jobs with a classic configuration and for jobs
@@ -92,6 +93,8 @@ using a Movie Render Graph. For a graph, the worker puts the output folder on a
 Global Output Settings node in front of the graph's output and the file name
 format on every file output node, in memory only, so the graph asset itself is
 not changed.
+
+Jobs that are unchecked in the queue are not submitted.
 
 The settings of a job can add to Unreal's command line on the worker, for
 example the scalability and texture streaming of the game overrides. For a

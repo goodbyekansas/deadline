@@ -205,7 +205,12 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             self.on_executor_finished_impl()
             return
 
+        skipped = []
         for job in self.pipeline_queue.get_jobs():
+            # Unchecked jobs are left out, like Movie Render Queue's own executor does
+            if not job.is_enabled():
+                unreal.log(f"Skipping `{job.job_name}`, which is disabled")
+                continue
 
             unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
 
@@ -236,27 +241,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 return
 
             if not deadline_job_id:
-                message = (
-                    f"A problem occurred submitting `{job.job_name}`. "
-                    f"Either the job doesn't have any data to submit, "
-                    f"or an error occurred getting the Deadline JobID. "
-                    f"This job status would not be reflected in the UI. "
-                    f"Check the logs for more details."
-                )
-                unreal.log_warning(message)
-                unreal.EditorDialog.show_message(
-                    "Submission Result", message, unreal.AppMsgType.OK
-                )
-                return
+                # A job without enabled shots. The other jobs are still submitted.
+                unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
+                skipped.append(job.job_name)
+                continue
 
-            else:
-                unreal.log(f"Deadline JobId: {deadline_job_id}")
-                self.job_ids.append(deadline_job_id)
+            unreal.log(f"Deadline JobId: {deadline_job_id}")
+            self.job_ids.append(deadline_job_id)
 
-                # Store the Deadline JobId in our job (the one that exists in
-                # the queue, not the duplicate) so we can match up Movie
-                # Pipeline jobs with status updates from Deadline.
-                job.user_data = deadline_job_id
+            # Store the Deadline JobId in our job (the one that exists in
+            # the queue, not the duplicate) so we can match up Movie
+            # Pipeline jobs with status updates from Deadline.
+            job.user_data = deadline_job_id
 
         # Now that we've sent a job to Deadline, we're going to request a status
         # update on them so that they transition from "Ready" to "Queued" or
@@ -267,6 +263,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             f"Successfully submitted {len(self.job_ids)} jobs to Deadline. JobIds: {', '.join(self.job_ids)}. "
             f"\nPlease use Deadline Monitor to track render job statuses"
         )
+        if skipped:
+            message += f"\nNot submitted, since no shots are enabled: {', '.join(skipped)}"
         unreal.log(message)
         self._warn_unused_shelf(shelved_changelist)
 
@@ -548,18 +546,16 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             unreal.log_warning("No shots enabled in shot mask, not submitting.")
             return
 
-        # Divide the job to render by the chunk size
-        # i.e {"O": "my_new_shot"} or {"0", "shot_1,shot_2,shot_4"}
+        # Each task renders Chunk Size shots, keyed by task id, i.e
+        # {"0": "shot_1,shot_2", "1": "shot_3"}. Deadline makes one task per
+        # "frame", so the chunking is done here and Deadline's is turned off.
         chunk_size = int(job_info.get("ChunkSize", 1))
         shots = {}
-        frame_list = []
         for index in range(0, len(shots_to_render), chunk_size):
+            shots[str(len(shots))] = ",".join(shots_to_render[index : index + chunk_size])
 
-            shots[str(index)] = ",".join(shots_to_render[index : index + chunk_size])
-
-            frame_list.append(str(index))
-
-        job_info["Frames"] = ",".join(frame_list)
+        job_info["Frames"] = f"0-{len(shots) - 1}"
+        job_info["ChunkSize"] = "1"
 
         # Get the current index of the ExtraInfoKeyValue pair, we will
         # increment the index, so we do not stomp other settings
