@@ -479,11 +479,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         # Look for our Game Override setting to pull the game mode to start
         # with. We start with this game mode even on a blank map to override
-        # the project default from kicking in. Graph jobs boot the movie
-        # pipeline game mode like Unreal's own executor does, and get their
-        # graph's game mode when the render loads the map.
+        # the project default from kicking in. Graph and Basic jobs boot the
+        # movie pipeline game mode like Unreal's own executor does, and get
+        # their graph's game mode when the render loads the map.
         game_override_class = None
-        if not new_job.is_using_graph_configuration():
+        if not (new_job.is_using_graph_configuration() or new_job.is_using_basic_configuration()):
             for setting in new_job.get_configuration().get_all_settings():
                 if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
                     # Unreal Engine 5.5 deprecated game_mode_override, which is

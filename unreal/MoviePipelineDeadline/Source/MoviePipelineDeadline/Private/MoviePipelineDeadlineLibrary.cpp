@@ -13,6 +13,23 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MoviePipelineDeadlineLibrary)
 
+UMovieGraphConfig* UMoviePipelineDeadlineLibrary::GetGraphConfig(UMoviePipelineExecutorJob* Job)
+{
+	if (!Job)
+	{
+		return nullptr;
+	}
+	if (Job->IsUsingGraphConfiguration())
+	{
+		return Job->GetGraphPreset();
+	}
+	if (Job->IsUsingBasicConfiguration() && Job->GetBasicConfig())
+	{
+		return UMoviePipelineBasicConfig::GenerateGraph(Job->GetBasicConfig(), GetTransientPackage());
+	}
+	return nullptr;
+}
+
 void UMoviePipelineDeadlineLibrary::GetNewProcessArguments(
 	UMoviePipelineExecutorJob* Job,
 	TArray<FString>& OutUrlParams,
@@ -28,16 +45,7 @@ void UMoviePipelineDeadlineLibrary::GetNewProcessArguments(
 	}
 
 	// The same as UMoviePipelineNewProcessExecutor::LaunchSubprocess, which isn't exposed
-	UMovieGraphConfig* GraphConfig = nullptr;
-	if (Job->IsUsingGraphConfiguration())
-	{
-		GraphConfig = Job->GetGraphPreset();
-	}
-	else if (Job->IsUsingBasicConfiguration())
-	{
-		GraphConfig = UMoviePipelineBasicConfig::GenerateGraph(Job->GetBasicConfig(), GetTransientPackage());
-	}
-
+	UMovieGraphConfig* GraphConfig = GetGraphConfig(Job);
 	if (GraphConfig)
 	{
 		FMovieGraphTraversalContext TraversalContext;

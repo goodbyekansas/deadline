@@ -88,11 +88,14 @@ task per shot. With a **Chunk Size** above 1 in the preset, each task renders th
 many shots instead. A task never renders part of a shot. Workers report each shot's progress back to Deadline, and the
 job's output folder can be opened from the Monitor.
 
-The output overrides work for jobs with a classic configuration and for jobs
-using a Movie Render Graph. For a graph, the worker puts the output folder on a
-Global Output Settings node in front of the graph's output and the file name
-format on every file output node, in memory only, so the graph asset itself is
-not changed.
+The output overrides work for all three kinds of jobs: a classic preset, a Movie
+Render Graph and the Basic configuration that new jobs get in Unreal Engine 5.8.
+For a graph, the worker puts the output folder on a Global Output Settings node
+in front of the graph's output and the file name format on every file output
+node, in memory only, so the graph asset itself is not changed. Graph and Basic
+jobs show their output folder in the Monitor, and jobs with a classic preset
+their files. For Basic jobs this needs plugin binaries built from this version
+of the plugin.
 
 Jobs that are unchecked in the queue are not submitted.
 

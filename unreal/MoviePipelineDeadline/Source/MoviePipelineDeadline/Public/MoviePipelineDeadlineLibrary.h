@@ -6,6 +6,7 @@
 
 #include "MoviePipelineDeadlineLibrary.generated.h"
 
+class UMovieGraphConfig;
 class UMoviePipelineExecutorJob;
 
 /**
@@ -17,6 +18,16 @@ class UMoviePipelineDeadlineLibrary : public UBlueprintFunctionLibrary
 	GENERATED_BODY()
 
 public:
+	/**
+	* Returns the Movie Render Graph a job renders with: its graph preset, or for a job with a Basic configuration,
+	* the graph Unreal generates from it.
+	*
+	* @param Job	The job to render
+	* @return		The graph, or nullptr for a job with a classic configuration
+	*/
+	UFUNCTION(BlueprintCallable, Category = "Movie Pipeline Deadline")
+	static UMovieGraphConfig* GetGraphConfig(UMoviePipelineExecutorJob* Job);
+
 	/**
 	* Collects the arguments a job's settings add to the command line of a new render process, like
 	* Movie Render Queue's own new process executor. Works for jobs with a classic configuration, a

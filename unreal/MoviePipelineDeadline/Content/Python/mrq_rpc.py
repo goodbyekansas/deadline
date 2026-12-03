@@ -466,16 +466,23 @@ class MRQRender(BaseRPC):
         Movie Render Graph jobs only report finished shots when they flush
         their files to disk after every shot, so the file names of a graph
         job never reach Deadline. Send the output directory of a graph job
-        instead, while the job is still valid.
+        instead, while the job is still valid. Jobs with a Basic
+        configuration render with a graph that the plugin's C++ library
+        generates, so plugin binaries without it only report graph jobs.
 
         :param job: Movie pipeline executor job
         """
-        if not job.is_using_graph_configuration():
+        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
+        if library:
+            graph = library.get_graph_config(job)
+        else:
+            graph = job.get_graph_preset() if job.is_using_graph_configuration() else None
+        if not graph:
             return
 
         # Reporting the output must never fail the render
         try:
-            directory = self._resolve_graph_output_directory(job)
+            directory = self._resolve_graph_output_directory(job, graph)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output directory: {err}")
             return
@@ -486,7 +493,7 @@ class MRQRender(BaseRPC):
             self.proxy.update_job_output_directories([directory])
 
     @staticmethod
-    def _resolve_graph_output_directory(job):
+    def _resolve_graph_output_directory(job, graph):
         """
         Resolves the output directory of a Movie Render Graph job
 
@@ -495,11 +502,12 @@ class MRQRender(BaseRPC):
         it sets the evaluated graph. This does the same in working order.
 
         :param job: Movie pipeline executor job using a graph
+        :param graph: The graph the job renders with
         :return: Output directory or an empty string
         """
         context = unreal.MovieGraphTraversalContext()
         context.job = job
-        evaluated_graph, error = job.get_graph_preset().create_flattened_graph(
+        evaluated_graph, error = graph.create_flattened_graph(
             context
         )
         if not evaluated_graph:

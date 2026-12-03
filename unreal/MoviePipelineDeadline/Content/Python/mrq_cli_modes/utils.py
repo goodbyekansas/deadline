@@ -250,7 +250,7 @@ def update_render_output(job, output_dir=None, output_filename=None):
     Updates that output directory and filename on a render job
 
     Jobs using a Movie Render Graph get them in the graph, see
-    update_graph_output.
+    update_graph_output, and jobs with a Basic configuration in that.
 
     :param job: MRQ job
     :param str output_dir: Output directory for renders
@@ -267,6 +267,15 @@ def update_render_output(job, output_dir=None, output_filename=None):
 
     if job.is_using_graph_configuration():
         update_graph_output(job.get_graph_preset(), output_dir, output_filename)
+        return
+
+    # Jobs with a Basic configuration, the default since Unreal Engine 5.8
+    if job.is_using_basic_configuration():
+        basic_config = job.get_basic_config()
+        if output_dir:
+            basic_config.output_directory = unreal.DirectoryPath(output_dir)
+        if output_filename:
+            basic_config.file_name_format = output_filename
         return
 
     # Get the job output settings
