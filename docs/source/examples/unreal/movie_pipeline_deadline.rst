@@ -36,11 +36,8 @@ Setting Project Settings
 These settings are optional and are typically used when you want to set a
 project wide default configuration.
 
-**Default Preset Library**: This accepts a Deadline Data Asset Preset Library
-and enables you to set a project-wide preset library.
-
-**Default Preset Name**: This is the name of the preset to use from the
-project's default preset library.
+**Default Job Preset**: The Deadline Job Preset that jobs use when they don't
+set their own, see :doc:`/source/unreal/02-quickstart`.
 
 The `Movie Render Queue` project settings need to use the executors defined
 by the Movie Pipeline Deadline plugin. The plugin sets them when the project
@@ -78,15 +75,18 @@ Render (Remote)
 #. Open the Movie Render Queue (MRQ) user interface by selecting **Window > Cinematics > Movie Render Queue** from the main menu.
 #. Add a sequence to the job queue.
 #. In the details panel under **Deadline**, set the Batch Name for the render job.
-#. Set the preset Library to the Data Asset you created for sequence rendering. If you leave this blank, the default project Preset Library will be used.
-#. Set the preset name you wish to use from the Preset Library. This is a required setting when using the Preset Library.
-#. Optionally, you can override the output location and file name format for the current job.
+#. Set **Job Preset** to the Deadline Job Preset to render with. If you leave it
+   empty, the project's **Default Job Preset** is used. **Preset Overrides**
+   change single settings of the preset for this job, such as its priority.
+#. Set **Output Directory Override** to a shared folder that everyone can reach,
+   see `Before you submit`_. Optionally, override the file name format too.
 #. Click **Render (Remote)**.
 
 Each job in the queue becomes one Deadline job named after the MRQ job, with one
 task per shot. With a **Chunk Size** above 1 in the preset, each task renders that
-many shots instead. A task never renders part of a shot. Workers report each shot's progress back to Deadline, and the
-job's output folder can be opened from the Monitor.
+many shots instead. A task never renders part of a shot. Workers report each
+task's progress to Deadline, and the job's output folder can be opened from the
+Monitor.
 
 The output overrides work for all three kinds of jobs: a classic preset, a Movie
 Render Graph and the Basic configuration that new jobs get in Unreal Engine 5.8.
@@ -164,9 +164,9 @@ Submit Movie Render Queue Asset
    opens the queue asset on a worker, not in your editor.
 #. Open the Queue Asset submitter by selecting **Deadline > Submit Movie Render Queue Asset** from the main menu.
 #. Set the Batch Name similar to the Render (Remote) workflow.
-#. Set the Preset Library to the Data Asset you created for sequence rendering.
-#. Set the submission and remote preset name. The *submission preset* is used
-   for the submission job, the *remote preset* for the render jobs it submits.
+#. Set the submission and remote Deadline Job Presets. The *submission preset*
+   is used for the submission job, the *remote preset* for the render jobs it
+   submits.
 
     .. note::
         For a detailed explanation on these settings, see the `Demo`_ video below.
@@ -191,6 +191,28 @@ This needs more from the farm than Render (Remote):
   render whatever files their copy of the project has. When that editor does
   use Perforce, the jobs carry its workspace's changelist. Files open in your
   workspace are never shelved this way, so submit them first.
+
+Before you submit
+-----------------
+
+Render (Remote) checks the jobs before it submits them and asks whether to
+submit anyway when it finds one of these mistakes:
+
+- **The output folder isn't shared.** By default, Movie Render Queue renders
+  into the project's *Saved* folder. On the farm that is each worker's own copy
+  of the project, so the frames end up spread over the workers. The same goes
+  for a relative folder or a drive of your own computer, such as ``C:``. Render
+  to a network share instead, with **Output Directory Override** or the output
+  folder of the job's configuration. Workers apply Deadline's path mapping to
+  it, so a Windows path also works on Linux workers.
+- **The sequence or map has unsaved changes.** The farm renders the saved files,
+  so changes you didn't save in the save dialog are not rendered.
+- **The pool or group doesn't exist.** A job with an unknown pool or group never
+  starts.
+
+These checks can't see whether the farm has your files: submit them to Perforce
+or let the submitter shelve them, see `Submitting from Perforce`_, or copy them
+to the shared copy of the project.
 
 Submitting from Perforce
 ------------------------
@@ -221,6 +243,46 @@ changelist with the shelved files in your workspace, named "Shelved for a
 Deadline render of changelist ...". Delete it once the render is done, with
 ``p4 shelve -d -c <changelist>`` and ``p4 change -d <changelist>``, or in P4V. When rendering from a shared copy
 of the project, shelved files are not possible, so submit them first.
+
+Troubleshooting
+---------------
+
+Each task's log in the Monitor holds Unreal's output. When the Unreal plugin has
+a **Logging Directory**, the full log of every render is also in
+``<Logging Directory>/<job ID>``. The worker's Unreal log is in the *Saved/Logs*
+folder of its copy of the project.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Error or symptom
+     - What it means
+   * - ``Render failed: ...`` with a *Last Movie Render Queue error*
+     - Movie Render Queue stopped the render. The last error usually says why,
+       for example a map or asset the worker doesn't have.
+   * - ``The shots [...] are not in the job``
+     - The worker's copy of the sequence doesn't have the shots that were
+       submitted. The sequence was changed or renamed after submitting, or the
+       worker has an older version of it.
+   * - ``Unreal didn't start the render within ... seconds``
+     - Unreal was still loading the project or compiling shaders. This takes
+       longest the first time a worker renders a project. Raise **RPC Process
+       Wait time** in the Unreal plugin's settings in the Monitor.
+   * - ``Could not find ...``
+     - The worker doesn't have the editor or project at the job's path. Check
+       the preset's **Executable** and **ProjectFile**, or Deadline's path
+       mapping.
+   * - ``Could not sync the Perforce workspace``
+     - The worker's Perforce user can't sync or unshelve. See the Perforce
+       section of the Deadline plugin's user guide.
+   * - ``deadlinecommand failed`` or ``Could not find .../deadlinecommand``
+     - Your computer can't submit to Deadline. Install the Deadline client, or
+       check that it can reach the repository.
+   * - The task finishes but no frames appear
+     - Look in the output folder the Monitor opens. When it is under the
+       project's *Saved* folder, the frames are on the worker, see
+       `Before you submit`_.
 
 Demo
 ----

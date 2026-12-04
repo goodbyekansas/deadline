@@ -6,75 +6,50 @@ Quickstart
 
 This quickstart guide demonstrates how to configure and submit a Deadline job.
 
-Create Deadline Data Asset
---------------------------
+Create a Deadline Job Preset
+----------------------------
 
-This plugin creates a custom **Data Asset** type called **DeadlineJobPresetLibrary**, designed to be a collection of job submission data.
-The preset library is a collection of Deadline job data in the form of key-value pairs. Each key represents the job preset name, and its corresponding value is the job data.
-The job data consists of a Deadline **Job Info** and Deadline **Plugin Info**.
+A **Deadline Job Preset** asset holds the settings of a Deadline job: its **Job Info**, such as the pool, group and
+priority, and its **Plugin Info**, the settings of the Deadline plugin that runs it.
 
 .. seealso::
 
    | `Job Info <https://docs.thinkboxsoftware.com/products/deadline/10.1/1_User%20Manual/manual/manual-submission.html#job-info-file-options>`_
    | `Plugin Info <https://docs.thinkboxsoftware.com/products/deadline/10.1/1_User%20Manual/manual/manual-submission.html#plug-in-info-file>`_
 
-To create a data asset:
+To create a preset:
 
-#. Right-click in the content browser and look for **Data Asset**. This asset type is usually located under **Miscellaneous**.
-#. In the Classes search box, type **DeadlineJobPresetLibrary**.
-
-    .. image:: _images/unreal_data_asset.png
-        :align: center
-        :width: 500px
-
-    |
-
-    .. image:: _images/unreal_deadline_preset.png
-        :align: center
-        :width: 500px
-
-    |
-
-#. Give your data asset a name representative of its use.
-#. Open the data asset, add a new preset, and give it a descriptive name.
-
-    .. image:: _images/unreal_deadline_sequence_preset.png
-        :align: center
-        :width: 1000px
-
-    |
+#. Right-click in the Content Browser and select **Miscellaneous > Deadline Job Preset**.
+#. Give the preset a name that says what it is for, and open it.
 
     .. _job-info-preset:
 
-#. Expand the **Job Info Preset** section and fill in the necessary details for the Deadline job. See `Job Info`_ for the available options and their definition.
-
-    .. note::
-        To add additional job options in the interface, you can add the key-value pairs of the option to a custom mapping **Extra Job Options** in the **Job Info Preset**.
+#. Fill in the job settings, such as **Pool**, **Group** and **Priority**. See `Job Info`_ for the available options. To
+   add options that the preset doesn't show, add them as key-value pairs to **Extra Job Options**.
 
     .. _plugin-info-preset:
 
-#. Expand the **Plugin Info Preset** section and input the parameters of your Deadline plugin as a key-value pair.
-   See `Plugin Info`_ for examples of parameters for different Deadline plugins.
-   It is important to know what parameters are required and optional for the specified Deadline plugin in the **Job Info Preset**.
+#. **Plugin Info** holds the parameters of the Deadline plugin as key-value pairs. See `Plugin Info`_ for examples.
+   A new preset leaves **Executable** and **ProjectFile** empty. Jobs then use the editor and project of the person who
+   submits them, so the preset works for everyone. Fill them in only when every job must use the same paths.
+#. Save the preset, and submit it to source control so others can use it.
 
-#. Save the Data Asset.
-
-|
+To give every Movie Render Queue job in a project this preset, set it as **Default Job Preset** in
+**Edit > Project Settings > Plugins > Movie Pipeline Deadline**.
 
 Submit Deadline Job
-------------------------
+-------------------
 
-To submit a Deadline job:
+Movie Render Queue renders are submitted from the Movie Render Queue window, see
+:doc:`/source/examples/unreal/movie_pipeline_deadline`.
+
+**Deadline > Submit Deadline Job** submits a preset as it is, for jobs that are not Movie Render Queue renders. It is
+hidden unless **Show Submit Job Menu** is turned on in **Edit > Project Settings > Plugins > Deadline Service**, and
+shows after the editor restarts. To submit a job:
 
 #. In Unreal Editor's main menu bar, click the **Deadline** menu and select **Submit Deadline Job**.
-#. Select your data asset from the **Preset Library** drop-down list.
-#. Select the preset name from the list of options. The list is generated from the preset names in the preset library.
+#. Select the Deadline Job Preset.
 #. Click Submit.
 
     .. warning::
         If a job could not be submitted, make sure to check the output logs for details.
-
-    .. image:: _images/unreal_deadline_data_asset.png
-        :align: center
-        :width: 1000px
-
