@@ -59,6 +59,29 @@ def fill_empty_paths(plugin_info):
             raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
 
 
+def output_directory_problem(directory):
+    """
+    Says why workers can't write renders where everyone finds them
+
+    :param str directory: Output directory, before Unreal resolves its {tokens}
+    :return: str, or empty when the directory looks shared
+    """
+    if not directory:
+        return ""
+    if "{project_dir}" in directory:
+        return "is in the project, so every worker renders into its own copy of the project."
+    if not (os.path.isabs(directory) or re.match(r"^([A-Za-z]:)?[\\/]", directory)):
+        return "is relative, so every worker renders into a folder of its own."
+    drive = re.match(r"^([A-Za-z]:)[\\/]?", directory)
+    if drive and os.name == "nt":
+        import ctypes
+
+        # 2 is a removable and 3 a fixed drive. Mapped network drives are 4.
+        if ctypes.windll.kernel32.GetDriveTypeW(f"{drive.group(1)}\\") in (2, 3):
+            return f"is on this computer's own drive {drive.group(1)}, which workers don't have."
+    return ""
+
+
 @unreal.uclass()
 class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
     """
@@ -143,6 +166,21 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             )
             self.on_executor_finished_impl()
             return
+
+        problems = self._check_jobs(pipeline_queue)
+        if problems:
+            listed = "\n\n".join(problems)
+            unreal.log_warning(f"Before submitting:\n{listed}")
+            # Unattended submissions go ahead, with the problems in the log
+            answer = unreal.EditorDialog.show_message(
+                "Check before submitting",
+                f"{listed}\n\nSubmit anyway?",
+                unreal.AppMsgType.YES_NO,
+                unreal.AppReturnType.YES,
+            )
+            if answer != unreal.AppReturnType.YES:
+                self.on_executor_finished_impl()
+                return
 
         self.pipeline_queue = pipeline_queue
 
@@ -230,9 +268,15 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 )
                 unreal.log_error(traceback.format_exc())
                 self.on_executor_errored_impl(None, True, str(err))
+                # Submitting again would render the jobs that are already on
+                # the farm twice
+                submitted = (
+                    f"\n\nThese jobs were submitted before it and are on the farm: {', '.join(self.job_ids)}."
+                    if self.job_ids else ""
+                )
                 unreal.EditorDialog.show_message(
                     "Submission Result",
-                    f"Failed to submit job `{job.job_name}` to Deadline with error: {str(err)}. "
+                    f"Failed to submit job `{job.job_name}` to Deadline with error: {str(err)}{submitted}\n\n"
                     f"See log for more details.",
                     unreal.AppMsgType.OK,
                 )
@@ -296,6 +340,54 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"No job was submitted with the files shelved in changelist {shelved_changelist}. "
                 f"Delete it with `p4 shelve -d -c {shelved_changelist}` and `p4 change -d {shelved_changelist}`."
             )
+
+    @staticmethod
+    def _check_jobs(pipeline_queue):
+        """
+        Finds mistakes in the jobs that would waste a render on the farm
+
+        :param pipeline_queue: The queue to submit
+        :return: list of str, one for each problem, for the artist to read
+        """
+        problems = []
+        dirty = {
+            package.get_name()
+            for package in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()
+            + unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages()
+        }
+        pools = groups = None
+        for job in pipeline_queue.get_jobs():
+            if not job.is_enabled():
+                continue
+            name = job.job_name
+
+            # Saving was declined in the save dialog
+            for asset in (job.sequence, job.map):
+                package = str(asset.export_text()).split(".")[0]
+                if package in dirty:
+                    problems.append(f"`{name}`: {package} has unsaved changes, which the farm doesn't render.")
+
+            directory = utils.get_output_directory(job)
+            problem = output_directory_problem(directory)
+            if problem:
+                problems.append(f"`{name}`: the output folder `{directory}` {problem}")
+
+            if not hasattr(job, "get_deadline_job_preset_struct_with_overrides"):
+                continue
+            preset = job.get_deadline_job_preset_struct_with_overrides()
+            try:
+                if pools is None:
+                    deadline_service = get_global_deadline_service_instance()
+                    pools, groups = deadline_service.pools, deadline_service.groups
+            except Exception as err:
+                # The submission reports the problem with the repository
+                unreal.log_warning(f"Could not get the pools and groups from Deadline: {err}")
+                pools, groups = [], []
+            if pools and preset.pool and preset.pool not in pools:
+                problems.append(f"`{name}`: the pool `{preset.pool}` doesn't exist. Pools: {', '.join(pools)}.")
+            if groups and preset.group and preset.group not in groups:
+                problems.append(f"`{name}`: the group `{preset.group}` doesn't exist. Groups: {', '.join(groups)}.")
+        return problems
 
     def _get_perforce_state(self):
         """
@@ -580,12 +672,12 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         job_info[f"ExtraInfoKeyValue{current_index}"] = f"shot_info={json.dumps(shots)}"
         current_index += 1
 
-        # Set the job output directory override on the deadline job
-        if hasattr(new_job, "output_directory_override"):
-            if new_job.output_directory_override.path:
-                job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={new_job.output_directory_override.path}"
-
-                current_index += 1
+        # The worker applies Deadline's path mapping to the output directory
+        # override, so the job's own output directory is sent as one too
+        output_directory = utils.get_output_directory(new_job)
+        if output_directory:
+            job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={output_directory}"
+            current_index += 1
 
         # Set the job filename format override on the deadline job
         if hasattr(new_job, "filename_format_override"):
