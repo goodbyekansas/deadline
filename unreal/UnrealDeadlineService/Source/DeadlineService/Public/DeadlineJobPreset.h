@@ -196,6 +196,17 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	/** Deadline Plugin info key value pair. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Advanced Job Options")
 	TMap<FString, FString> PluginInfo;
+
+	/**
+	 * Arguments of your editor's command line that Movie Render Queue jobs don't get, like -plugin for plugins only
+	 * installed on your computer. Jobs get the whole command line of the editor that submits them. Entries are
+	 * wildcard patterns that ignore case: -plugin leaves out -plugin with any value, -plugin=*AppData* only the
+	 * plugins under AppData. By default, plugins in a user's home folder are left out, since workers don't have
+	 * them. The CommandLineArguments in Plugin Info are always kept.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Advanced Job Options")
+	TArray<FString> EditorArgumentsToLeaveOut = {
+		TEXT("-plugin=*\\Users\\*"), TEXT("-plugin=*:/Users/*"), TEXT("-plugin=/Users/*"), TEXT("-plugin=/home/*")};
 };
 
 

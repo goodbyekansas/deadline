@@ -1,6 +1,7 @@
 # Copyright Epic Games, Inc. All Rights Reserved
 
 # Built-In
+import fnmatch
 import os
 import re
 import json
@@ -34,6 +35,36 @@ def remove_local_arguments(arguments):
     return re.sub(
         rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
     )
+
+
+def leave_out_arguments(arguments, patterns):
+    """
+    Removes the arguments a Deadline Job Preset leaves out
+
+    Movie Render Queue gives every job the submitting editor's command line,
+    which can point at files only the submitter has, like ``-plugin`` for
+    plugins installed for one user. Presets list those in Editor Arguments To
+    Leave Out.
+
+    :param list[str] arguments: Command line arguments, one per item
+    :param patterns: Wildcard patterns for whole arguments, ignoring case,
+        like ``-plugin=*pipeline-packages*``. A pattern without a value, like
+        ``-plugin``, matches the argument with any value.
+    :return: list[str], the arguments that match none of the patterns
+    """
+    patterns = [pattern.strip().lstrip("-").lower() for pattern in patterns if pattern.strip()]
+    kept = []
+    for argument in arguments:
+        lowered = argument.lstrip("-").lower()
+        if any(
+            fnmatch.fnmatchcase(lowered, pattern + suffix)
+            for pattern in patterns
+            for suffix in ("", "=*", ":*")
+        ):
+            unreal.log(f"Leaving out `{argument}`, which the job's preset leaves out")
+        else:
+            kept.append(argument)
+    return kept
 
 
 def output_directory_problem(directory):
@@ -453,9 +484,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         try:
             if hasattr(job, "batch_name"):
                 batch_name = job.batch_name
-                job_info, plugin_info = get_deadline_info_from_preset(
-                    job_preset_struct=job.get_deadline_job_preset_struct_with_overrides()
-                )
+                preset_struct = job.get_deadline_job_preset_struct_with_overrides()
             else:
                 # Plain jobs take the preset the command line gave them once,
                 # else the project's, else an empty one that uses the
@@ -468,7 +497,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 )
                 preset_name = "an empty preset" if job_preset.get_name().startswith("Default__") else f"`{job_preset.get_name()}`"
                 unreal.log_warning(f"`{job.job_name}` is not a Deadline job, it is submitted with {preset_name}.")
-                job_info, plugin_info = get_deadline_info_from_preset(job_preset=job_preset)
+                preset_struct = job_preset.job_preset_struct
+            job_info, plugin_info = get_deadline_info_from_preset(job_preset_struct=preset_struct)
 
         # Fail the submission if any errors occur
         except Exception as err:
@@ -476,6 +506,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"An error occurred getting the deadline job and plugin "
                 f"details. \n\tError: {err} "
             )
+
+        # Plugin binaries older than the Python don't have the property
+        command_args = leave_out_arguments(
+            command_args, getattr(preset_struct, "editor_arguments_to_leave_out", [])
+        )
 
         fill_empty_paths(plugin_info)
 

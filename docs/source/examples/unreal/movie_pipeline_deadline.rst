@@ -118,6 +118,20 @@ Jobs then use the editor and project of the user who submits them, so one
 preset works for everyone, whatever their install path. This works the same for
 Submit Movie Render Queue Asset, below.
 
+Jobs also get the command line of the editor that submits them, like Movie
+Render Queue's own renders in a new process. When it points at files only your
+computer has, such as ``-plugin`` for a plugin installed for your user, list
+those arguments in the preset's **Editor Arguments To Leave Out**, which MRQ
+jobs also show and can override. The entries are wildcard patterns that ignore
+case: ``-plugin`` leaves out every ``-plugin=...``, and
+``-plugin=*AppData*`` only plugins under *AppData*. By default, the list leaves
+out plugins in a user's home folder, such as ``C:\Users\<name>`` or
+``/home/<name>``, which workers don't have. The submit log lists the
+arguments that were left out. Arguments in the preset's own
+**CommandLineArguments** are always kept. ``-execcmds``, ``-run``, ``-script``
+and ``-nullrhi`` are always left out, since they would run your editor's
+scripts or submit the job again on the worker.
+
 Rendering a level without opening it
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -276,6 +290,10 @@ folder of its copy of the project.
    * - ``Could not sync the Perforce workspace``
      - The worker's Perforce user can't sync or unshelve. See the Perforce
        section of the Deadline plugin's user guide.
+   * - An error from a plugin or script that only you have, often with a path
+       to your own user folder
+     - Your editor was started with arguments that load it, and jobs inherit
+       them. Add them to the preset's **Editor Arguments To Leave Out**.
    * - ``deadlinecommand failed`` or ``Could not find .../deadlinecommand``
      - Your computer can't submit to Deadline. Install the Deadline client, or
        check that it can reach the repository.
