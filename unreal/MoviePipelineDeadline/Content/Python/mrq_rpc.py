@@ -35,6 +35,10 @@ class MRQRender(BaseRPC):
         self._manifest = None
         self._sequence_data = None
 
+        # Reports the render's progress to Deadline while a job renders
+        self._progress_tick_handle = None
+        self._progress_time = 0.0
+
     def _get_queue(self):
         """
         Render a MRQ queue asset
@@ -205,6 +209,9 @@ class MRQRender(BaseRPC):
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
         )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
+        )
 
         # Set executor finished callbacks
         executor.on_executor_finished_delegate.add_callable(
@@ -247,6 +254,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -297,6 +307,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -450,10 +463,124 @@ class MRQRender(BaseRPC):
             # Update the paths on the deadline job
             self.proxy.update_job_output_filenames(list(file_patterns))
 
+    def _on_job_started_callback(self, job):
+        """
+        Callback to execute when a job starts rendering
+
+        Movie Render Graph jobs only report finished shots when they flush
+        their files to disk after every shot, so the file names of a graph
+        job never reach Deadline. Send the output directory of a graph job
+        instead, while the job is still valid. Jobs with a Basic
+        configuration render with a graph that the plugin's C++ library
+        generates, so plugin binaries without it only report graph jobs.
+
+        :param job: Movie pipeline executor job
+        """
+        if not self._progress_tick_handle:
+            self._progress_tick_handle = unreal.register_slate_post_tick_callback(self._report_progress)
+
+        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
+        if library:
+            graph = library.get_graph_config(job)
+        else:
+            graph = job.get_graph_preset() if job.is_using_graph_configuration() else None
+        if not graph:
+            return
+
+        # Reporting the output must never fail the render
+        try:
+            directory = self._resolve_graph_output_directory(job, graph)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output directory: {err}")
+            return
+
+        if directory:
+            directory = os.path.normpath(directory).replace("\\", "/")
+            unreal.log(f"Updating remote output directory: {directory}")
+            self.proxy.update_job_output_directories([directory])
+
+    @staticmethod
+    def _resolve_graph_output_directory(job, graph):
+        """
+        Resolves the output directory of a Movie Render Graph job
+
+        Unreal's own resolve_output_directory_from_job fails for graph jobs
+        in Unreal Engine 5.8, because it resolves the version number before
+        it sets the evaluated graph. This does the same in working order.
+
+        :param job: Movie pipeline executor job using a graph
+        :param graph: The graph the job renders with
+        :return: Output directory or an empty string
+        """
+        context = unreal.MovieGraphTraversalContext()
+        context.job = job
+        evaluated_graph, error = graph.create_flattened_graph(
+            context
+        )
+        if not evaluated_graph:
+            unreal.log_warning(f"Could not evaluate the render graph: {error}")
+            return ""
+
+        output_settings = evaluated_graph.get_setting_for_branch(
+            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
+        )
+        if not output_settings:
+            return ""
+
+        params = unreal.MovieGraphFilenameResolveParams()
+        params.job = job
+        params.evaluated_config = evaluated_graph
+        params.initialization_time = unreal.MathLibrary.utc_now()
+        identifier = params.render_data_identifier
+        identifier.root_branch_name = "Globals"
+        params.render_data_identifier = identifier
+        params.version = unreal.MovieGraphLibrary.resolve_version_number(
+            params, False
+        )
+
+        directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(
+            output_settings.output_directory.path, params
+        )
+        return directory
+
+    def _report_progress(self, delta_seconds):
+        """
+        Sends the progress of the running render to Deadline every few seconds
+
+        The executor doesn't give Python its running pipeline, so this looks
+        for it among the loaded objects.
+
+        :param float delta_seconds: Time since the last tick
+        """
+        self._progress_time += delta_seconds
+        if self._progress_time < 5:
+            return
+        self._progress_time = 0.0
+        for pipeline in unreal.ObjectIterator(unreal.MoviePipelineBase):
+            if isinstance(pipeline, unreal.MovieGraphPipeline):
+                library = unreal.MovieGraphLibrary
+            elif isinstance(pipeline, unreal.MoviePipeline):
+                library = unreal.MoviePipelineLibrary
+            else:
+                continue
+            # Leaves out the class defaults and the pipelines of earlier tasks
+            if library.get_pipeline_state(pipeline) == unreal.MovieRenderPipelineState.PRODUCING_FRAMES:
+                self.proxy.set_progress(library.get_completion_percentage(pipeline) * 100)
+                return
+
+    def _stop_progress(self):
+        """
+        Stops reporting the render's progress
+        """
+        if self._progress_tick_handle:
+            unreal.unregister_slate_post_tick_callback(self._progress_tick_handle)
+            self._progress_tick_handle = None
+
     def _on_job_finished(self, executor=None, success=None):
         """
         Callback to execute on executor finished
         """
+        self._stop_progress()
         # TODO: add th ability to set the output directory for the task
         unreal.log(f"Task {self.current_task_id} complete!")
         self.task_complete = True
@@ -462,11 +589,13 @@ class MRQRender(BaseRPC):
         """
         Callback to execute on job failed
         """
-        unreal.log_error(f"Is fatal job error: {is_fatal}")
-        unreal.log_error(
-            f"An error occurred executing task `{self.current_task_id}`: \n\t{error}"
-        )
-        self.proxy.fail_render(error)
+        self._stop_progress()
+        # Logged as a warning, since Deadline fails the task on the first
+        # Python error line and would show this line instead of the error.
+        # Movie Render Queue's own error is in the log before this line.
+        message = f"Render failed: {error or 'see the Movie Render Queue errors in the log'}"
+        unreal.log_warning(message)
+        self.proxy.fail_render(message)
 
 
 if __name__ == "__main__":

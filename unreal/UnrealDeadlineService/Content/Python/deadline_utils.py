@@ -218,3 +218,25 @@ def get_editor_deadline_globals():
     except AttributeError:
         __main__.__editor_deadline_globals__ = {}
         return __main__.__editor_deadline_globals__
+
+
+def fill_empty_paths(plugin_info):
+    """
+    Fills in an empty Executable and ProjectFile in a job's plugin info
+
+    A preset can leave them empty, so the same preset works for everyone.
+    Those jobs use the editor and project of the user who submits them.
+
+    :param dict plugin_info: The job's plugin info, changed in place
+    :raises RuntimeError: When there is no value to fill in
+    """
+    default_plugin_info = (
+        unreal.get_default_object(unreal.DeadlineJobPreset)
+        .get_editor_property("job_preset_struct")
+        .get_editor_property("plugin_info")
+    )
+    for key in ("Executable", "ProjectFile"):
+        if not plugin_info.get(key):
+            plugin_info[key] = default_plugin_info.get(key, "")
+        if not plugin_info[key]:
+            raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")

@@ -2,6 +2,7 @@
 #  Copyright Epic Games, Inc. All Rights Reserved
 
 import os
+import re
 import time
 import sys
 from datetime import datetime
@@ -16,6 +17,80 @@ from DeadlineRPC import (
     DeadlineRPCServerThread,
     BaseDeadlineRPCJobManager
 )
+import perforce_sync
+
+
+def get_project_root(deadline_plugin):
+    """
+    Returns the folder that `{ProjectRoot}` in a job's paths stands for
+
+    The Perforce sync sets it for the task's process. Without Perforce it can
+    come from the job's or the worker's environment.
+
+    :param deadline_plugin: The Deadline plugin
+    :return: The folder, or empty
+    """
+    return deadline_plugin.GetProcessEnvironmentVariable(
+        "ProjectRoot"
+    ) or deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+
+
+def add_render_offscreen(arguments, enabled):
+    """
+    Adds -RenderOffscreen to Unreal's arguments, so Unreal renders without
+    opening a window
+
+    Workers often run without a display or as a service without a desktop.
+    Jobs that already render offscreen are left as they are.
+
+    :param str arguments: Unreal command line arguments
+    :param bool enabled: The plugin's Render offscreen setting
+    :return: Arguments to start Unreal with
+    """
+    if enabled and "-renderoffscreen" not in arguments.lower():
+        return f"{arguments} -RenderOffscreen"
+    return arguments
+
+
+def add_user_dir(arguments, user_dir):
+    """
+    Makes Unreal write Saved, Intermediate and its virtual texture cache to
+    another folder, instead of into the project
+
+    :param str arguments: Unreal command line arguments
+    :param str user_dir: Folder to write to, or empty
+    :return: Arguments to start Unreal with
+    """
+    if not user_dir or "-userdir=" in arguments.lower():
+        return arguments
+    user_dir = user_dir.replace("\\", "/").rstrip("/")
+    return (
+        f'{arguments} -UserDir="{user_dir}" '
+        f'"-ini:Engine:[VirtualTextureChunkDDCCache]:Path={user_dir}/DerivedDataCache/VT"'
+    )
+
+
+def native_executable(executable):
+    """
+    Points an Unreal executable at the binaries for the worker's platform
+
+    Jobs from Windows artists name Win64 binaries, which a Linux worker can't
+    run, and the other way around. Executables that exist are left as they
+    are, so a job that names the worker's own binaries keeps them.
+
+    :param str executable: Unreal executable from the job
+    :return: Executable to start
+    """
+    if os.path.exists(executable):
+        return executable
+    executable = executable.replace("\\", "/")
+    if sys.platform.startswith("linux"):
+        candidate = re.sub(r"(?i)/Binaries/Win64/(.+?)(\.exe)?$", r"/Binaries/Linux/\1", executable)
+    elif sys.platform == "win32":
+        candidate = re.sub(r"/Binaries/Linux/(.+?)$", r"/Binaries/Win64/\1.exe", executable)
+    else:
+        return executable
+    return candidate if os.path.exists(candidate) else executable
 
 
 def GetDeadlinePlugin():
@@ -69,6 +144,12 @@ class UnrealEnginePlugin(DeadlinePlugin):
         # Keep track of when Job Ended has been called
         self._job_ended = False
 
+        # The Perforce workspace synced for the current job, if any
+        self._perforce_workspace = None
+
+        # Fails tasks on errors in Unreal's output
+        self.error_handler = UnrealErrorHandler(self)
+
         # set the plugin to commandline mode by default. This will launch the
         # editor and wait for the process to exit. There is no communication
         # with the deadline process.
@@ -101,20 +182,13 @@ class UnrealEnginePlugin(DeadlinePlugin):
             self.GetPluginInfoEntryWithDefault("CommandLineMode", "true")
         )
 
-        if self._commandline_mode:
-            self.AddStdoutHandlerCallback(
-                ".*Progress: (\d+)%.*"
-            ).HandleCallback += self._handle_progress
-            self.AddStdoutHandlerCallback(
-                ".*"
-            ).HandleCallback += self._handle_stdout
-
         self.LogInfo("Initialization complete!")
 
     def _on_start_job(self):
         """
         This is executed when the plugin picks up a job
         """
+        self._sync_perforce()
 
         # Skip if we are in commandline mode
         if self._commandline_mode:
@@ -161,6 +235,11 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Execute the render task
         """
+        # A job that is re-queued on the same process renders again without
+        # StartJob, after EndJob reverted the files it unshelved
+        if self._job_ended and not self._perforce_workspace:
+            self._sync_perforce()
+
         # This starts a self-managed process that terminates based on the exit
         # code of the process. 0 means success
         if self._commandline_mode:
@@ -240,22 +319,24 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Called when the job ends
         """
-        if self._commandline_mode:
-            return
+        if not self._commandline_mode:
+            self.FlushMonitoredManagedProcessStdout(self._unreal_process_name)
+            self.LogWarning("EndJob called")
+            self.ShutdownMonitoredManagedProcess(self._unreal_process_name)
 
-        self.FlushMonitoredManagedProcessStdout(self._unreal_process_name)
-        self.LogWarning("EndJob called")
-        self.ShutdownMonitoredManagedProcess(self._unreal_process_name)
+            # Gracefully shutdown the RPC manager. This will also shut down any
+            # threads spun up by the manager
+            if self._deadline_rpc_manager:
+                self._deadline_rpc_manager.shutdown()
 
-        # Gracefully shutdown the RPC manager. This will also shut down any
-        # threads spun up by the manager
-        if self._deadline_rpc_manager:
-            self._deadline_rpc_manager.shutdown()
+            # Mark the job as ended. This also helps us to know when a job has
+            # been re-queued, so we can get a new instance of the RPC manager,
+            # as Deadline calls End Job when an error occurs
+            self._job_ended = True
 
-        # Mark the job as ended. This also helps us to know when a job has
-        # been re-queued, so we can get a new instance of the RPC manager,
-        # as Deadline calls End Job when an error occurs
-        self._job_ended = True
+        # After Unreal has exited, which may still have the unshelved files
+        # open, and on Windows locked
+        self._revert_perforce()
 
     def _on_process_exit(self):
         # If the process ends unexpectedly, make sure we shut down the manager
@@ -266,19 +347,121 @@ class UnrealEnginePlugin(DeadlinePlugin):
         if self._deadline_rpc_manager:
             self._deadline_rpc_manager.shutdown()
 
-    def _handle_stdout(self):
+    def _sync_perforce(self):
         """
-        Handle stdout
-        """
-        self._deadline_plugin.LogInfo(self.GetRegexMatch(0))
+        Syncs the worker's Perforce workspace to the job's changelist
 
-    def _handle_progress(self):
+        Jobs submitted from a Perforce workspace name the changelist, the
+        stream or depot path and maybe a shelved changelist. The workspace
+        root becomes `ProjectRoot`, so the job's `{ProjectRoot}` paths point
+        into it.
         """
-        Handles any progress reports
-        :return:
+        changelist = self.GetPluginInfoEntryWithDefault("PerforceChangelist", "").strip()
+        if not changelist:
+            return
+
+        if self.GetConfigEntryWithDefault("PerforceSharedRoot", "").strip():
+            self._use_shared_copy(changelist)
+            return
+
+        try:
+            self._perforce_workspace = perforce_sync.sync_workspace(
+                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
+                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
+                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
+                name_template=self.GetConfigEntryWithDefault(
+                    "PerforceWorkspaceName", "deadline_{worker}_{source}"
+                ),
+                root_template=self.GetConfigEntryWithDefault(
+                    "PerforceWorkspaceRoot", "~/DeadlinePerforce/{workspace}"
+                ),
+                worker=self._worker_name(),
+                changelist=changelist,
+                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
+                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
+                shelved_changelist=self.GetPluginInfoEntryWithDefault(
+                    "PerforceShelvedChangelist", ""
+                ).strip(),
+                force=StringUtils.ParseBoolean(
+                    self.GetPluginInfoEntryWithDefault("PerforceForceSync", "false")
+                ),
+                log=self.LogInfo,
+            )
+        except Exception as err:
+            self.FailRender(f"Could not sync the Perforce workspace: {err}")
+
+        self.SetProcessEnvironmentVariable("ProjectRoot", self._perforce_workspace.root)
+        self.LogInfo(f"Synced `{self._perforce_workspace.root}` to changelist {changelist}")
+
+    def _worker_name(self):
         """
-        progress = float(self.GetRegexMatch(1))
-        self.SetProgress(progress)
+        Returns the worker name for the Perforce templates
+
+        Task threads after the first get their thread number added, so
+        workers that render concurrent tasks give each its own workspace and
+        user folder instead of syncing and reverting the same one.
+
+        :return: Worker name
+        """
+        thread = self.GetThreadNumber()
+        return self.GetSlaveName() if thread == 0 else f"{self.GetSlaveName()}_{thread}"
+
+    def _use_shared_copy(self, changelist):
+        """
+        Uses a shared copy of the project instead of a workspace of our own
+
+        Something else keeps the shared copy synced. Unreal writes Saved and
+        Intermediate to a local folder per worker, because many workers render
+        from the shared copy at the same time.
+
+        :param str changelist: Changelist the job was submitted from
+        """
+        source = (
+            self.GetPluginInfoEntryWithDefault("PerforceStream", "")
+            or self.GetPluginInfoEntryWithDefault("PerforceDepotPath", "")
+        )
+        try:
+            root = perforce_sync.use_shared_copy(
+                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
+                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
+                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
+                root_template=self.GetConfigEntryWithDefault("PerforceSharedRoot", ""),
+                workspace_template=self.GetConfigEntryWithDefault("PerforceSharedWorkspace", ""),
+                worker=self._worker_name(),
+                changelist=changelist,
+                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
+                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
+                shelved_changelist=self.GetPluginInfoEntryWithDefault(
+                    "PerforceShelvedChangelist", ""
+                ).strip(),
+                log=self.LogInfo,
+            )
+            user_dir = os.path.expanduser(
+                perforce_sync.fill_template(
+                    self.GetConfigEntryWithDefault("PerforceSharedUserDir", "~/DeadlineUnreal/{worker}"),
+                    "Local folder for Saved and Intermediate",
+                    worker=perforce_sync.safe_name(self._worker_name()),
+                    source=perforce_sync.safe_name(source),
+                )
+            )
+        except Exception as err:
+            self.FailRender(f"Could not use the shared copy of the project: {err}")
+
+        self.SetProcessEnvironmentVariable("ProjectRoot", root)
+        self.SetProcessEnvironmentVariable("UnrealUserDir", user_dir)
+        self.LogInfo(f"Using the shared copy `{root}` at changelist {changelist}")
+
+    def _revert_perforce(self):
+        """
+        Reverts files the job unshelved, so the next job starts clean
+        """
+        if not self._perforce_workspace:
+            return
+        try:
+            self._perforce_workspace.revert()
+        except Exception as err:
+            self.LogWarning(f"Could not revert the Perforce workspace: {err}")
+        self._perforce_workspace = None
 
     def _get_startup_directory(self):
         """
@@ -288,7 +471,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
             "StartupDirectory", ""
         ).strip()
         # Get the project root path
-        project_root = self.GetProcessEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self)
 
         if startup_dir:
             if project_root:
@@ -296,6 +479,80 @@ class UnrealEnginePlugin(DeadlinePlugin):
 
             self.LogInfo("Startup Directory: {dir}".format(dir=startup_dir))
             return startup_dir.replace("\\", "/")
+
+
+def redirect_to_logging_directory(process, deadline_plugin):
+    """
+    Writes Unreal's output to the job's Logging Directory, when it has one
+
+    :param process: ManagedProcess running Unreal
+    :param deadline_plugin: The plugin instance
+    """
+    logs_dir = deadline_plugin.GetPluginInfoEntryWithDefault("LoggingDirectory", "")
+    if not logs_dir:
+        return
+
+    # One folder per job, with one log per worker and start. The job ID and
+    # this time format are valid file names on every platform.
+    log_file_dir = os.path.join(RepositoryUtils.CheckPathMapping(logs_dir), deadline_plugin.GetJob().JobId)
+    os.makedirs(log_file_dir, exist_ok=True)
+
+    # If a log directory is specified, this may redirect stdout to the log
+    # file instead. This is a builtin Deadline behavior
+    process.RedirectStdoutToFile(
+        os.path.join(log_file_dir, f"{deadline_plugin._worker_name()}_{datetime.now():%Y-%m-%d_%H-%M-%S}.log")
+    )
+
+
+class UnrealErrorHandler:
+    """
+    Fails the task on Python errors in Unreal's output
+
+    Unreal logs a Python traceback one line at a time. The task fails on the
+    line with the exception, which says what went wrong, with the traceback
+    after it. The last Movie Render Queue error is added, since Movie Render
+    Queue often reports why a render stopped only there.
+    """
+
+    def __init__(self, deadline_plugin):
+        self._deadline_plugin = deadline_plugin
+        self._traceback = []
+        self.last_render_error = ""
+
+    def add_handlers(self, process):
+        """
+        Adds the stdout handlers to a managed process
+
+        :param process: ManagedProcess
+        """
+        process.AddStdoutHandlerCallback(
+            "LogPython: Error: (.*)"
+        ).HandleCallback += lambda: self._handle_python_error(process.GetRegexMatch(1))
+        process.AddStdoutHandlerCallback(
+            "LogMovieRenderPipeline: Error: (.*)"
+        ).HandleCallback += lambda: self._handle_render_error(process.GetRegexMatch(1))
+
+    def fail_render(self, message):
+        """
+        Fails the task, with the last Movie Render Queue error
+
+        :param str message: Why the task failed
+        """
+        if self.last_render_error:
+            message = f"{message}\n\nLast Movie Render Queue error: {self.last_render_error}"
+        self._deadline_plugin.FailRender(message)
+
+    def _handle_python_error(self, line):
+        if line.startswith(("Traceback (most recent call last)", " ", "During handling", "The above exception")) or not line.strip():
+            self._traceback.append(line)
+            return
+        message = "\n".join([line, ""] + self._traceback) if self._traceback else line
+        self._traceback = []
+        self.fail_render(message)
+
+    def _handle_render_error(self, line):
+        self.last_render_error = line
+        self._deadline_plugin.LogWarning(line)
 
 
 class UnrealEngineManagedProcess(ManagedProcess):
@@ -370,48 +627,16 @@ class UnrealEngineManagedProcess(ManagedProcess):
 
         # Set the stdout handlers.
 
-        self.AddStdoutHandlerCallback(
-            "LogPython: Error:.*"
-        ).HandleCallback += self._handle_stdout_error
+        self._deadline_plugin.error_handler.add_handlers(self)
         self.AddStdoutHandlerCallback(
             "Warning:.*"
         ).HandleCallback += self._handle_stdout_warning
 
-        logs_dir = self._deadline_plugin.GetPluginInfoEntryWithDefault(
-            "LoggingDirectory", ""
-        )
-
-        if logs_dir:
-
-            job = self._deadline_plugin.GetJob()
-
-            log_file_dir = os.path.join(
-                job.JobName,
-                f"{job.JobSubmitDateTime.ToUniversalTime()}".replace(" ", "-"),
-            )
-
-            if not os.path.exists(log_file_dir):
-                os.makedirs(log_file_dir)
-
-            # If a log directory is specified, this may redirect stdout to the
-            # log file instead. This is a builtin Deadline behavior
-            self.RedirectStdoutToFile(
-                os.path.join(
-                    log_file_dir,
-                    f"{self._deadline_plugin.GetSlaveName()}_{datetime.now()}.log".replace(" ", "-")
-                )
-            )
-
-    def _handle_std_out(self):
-        self._deadline_plugin.LogInfo(self.GetRegexMatch(0))
+        redirect_to_logging_directory(self, self._deadline_plugin)
 
     # Callback for when a line of stdout contains a WARNING message.
     def _handle_stdout_warning(self):
         self._deadline_plugin.LogWarning(self.GetRegexMatch(0))
-
-    # Callback for when a line of stdout contains an ERROR message.
-    def _handle_stdout_error(self):
-        self._deadline_plugin.FailRender(self.GetRegexMatch(0))
 
     def render_task(self):
         """
@@ -422,6 +647,9 @@ class UnrealEngineManagedProcess(ManagedProcess):
         if not self._deadline_rpc_manager:
             self._deadline_plugin.FailRender("No rpc manager was running!")
 
+        # Only errors of this task explain why it failed
+        self._deadline_plugin.error_handler.last_render_error = ""
+
         # Start a timer to monitor the process time
         start_time = time.time()
 
@@ -429,8 +657,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
         if not self._temp_rpc_client:
             self._temp_rpc_client = self._deadline_rpc_manager.get_temporary_client_proxy()
 
-
-        print("Is server and client connected?", self._temp_rpc_client.is_connected())
 
         # Make sure we have a manager running, and we can establish a connection
         if not self._temp_rpc_client.is_connected():
@@ -453,12 +679,16 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 self._deadline_plugin.FlushMonitoredManagedProcessStdout(
                     self._name
                 )
+                # Fails the task when Unreal exited, for example after a crash
+                self._deadline_plugin.VerifyMonitoredManagedProcess(self._name)
                 time.sleep(2)
             else:
 
                 # Fail the render after waiting too long
                 self._deadline_plugin.FailRender(
-                    "A connection was not established with an unreal process"
+                    f"Unreal didn't start the render within {self._process_wait_time} seconds. When it was still "
+                    "loading the project or compiling shaders, raise RPC Process Wait time in the UnrealEngine5 "
+                    "plugin settings."
                 )
 
         # if we are connected, wait till the process task is marked as
@@ -468,6 +698,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         ):
             # Keep flushing stdout
             self._deadline_plugin.FlushMonitoredManagedProcessStdout(self._name)
+            time.sleep(0.5)
 
         # Flush one last time
         self._deadline_plugin.FlushMonitoredManagedProcessStdout(self._name)
@@ -486,7 +717,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         # Resolve any path mappings required
         executable = RepositoryUtils.CheckPathMapping(executable)
 
-        project_root = self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self._deadline_plugin)
 
         # If a project root is specified in the environment, it is assumed a
         # previous process resolves the root location of the executable and
@@ -494,6 +725,8 @@ class UnrealEngineManagedProcess(ManagedProcess):
         if project_root:
             # Resolve any `{ProjectRoot}` tokens present in the executable path
             executable = executable.format(ProjectRoot=project_root)
+
+        executable = native_executable(executable)
 
         # Make sure the executable exists
         if not FileUtils.FileExists(executable):
@@ -523,7 +756,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         uproject = RepositoryUtils.CheckPathMapping(uproject)
 
         # Get the project root path
-        project_root = self._deadline_plugin.GetEnvironmentVariable("ProjectRoot")
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -538,7 +771,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 self._deadline_plugin.FailRender("Could not find executable path to resolve relative path.")
 
             # Find executable root
-            import re
             engine_dir = re.findall("([\s\S]*.Engine)", self._executable_path)
             if not engine_dir:
                 self._deadline_plugin.FailRender("Could not find executable Engine directory.")
@@ -570,7 +802,15 @@ class UnrealEngineManagedProcess(ManagedProcess):
             "-allowstdoutlogverbosity",
         ]
 
-        arguments = " ".join(job_command_args)
+        arguments = add_user_dir(
+            add_render_offscreen(
+                " ".join(job_command_args),
+                StringUtils.ParseBoolean(
+                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
+                ),
+            ),
+            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
+        )
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
 
         return arguments
@@ -642,20 +882,14 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         self.AddStdoutHandlerCallback(
             ".*Progress: (\d+)%.*"
         ).HandleCallback += self._handle_progress
-
-        # self.AddStdoutHandlerCallback("LogPython: Error:.*").HandleCallback += self._handle_stdout_error
+        self._deadline_plugin.error_handler.add_handlers(self)
+        redirect_to_logging_directory(self, self._deadline_plugin)
 
         # Get the current frames for the task
         current_task_frames = self._deadline_plugin.GetCurrentTask().TaskFrameString
 
         # Set the frames sting as an environment variable
         self.SetEnvironmentVariable("CURRENT_RENDER_FRAMES", current_task_frames)
-
-    def _handle_stdout_error(self):
-        """
-        Callback for when a line of stdout contains an ERROR message.
-        """
-        self._deadline_plugin.FailRender(self.GetRegexMatch(0))
 
     def _check_exit_code(self, exit_code):
         """
@@ -693,13 +927,13 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         # Get the executable from the plugin
         executable = RepositoryUtils.CheckPathMapping(executable)
         # Get the project root path
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        )
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
             executable = executable.format(ProjectRoot=project_root)
+
+        executable = native_executable(executable)
 
         if not FileUtils.FileExists(executable):
             self._deadline_plugin.FailRender(
@@ -734,9 +968,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         project_file = RepositoryUtils.CheckPathMapping(project_file)
 
         # Get the project root path
-        project_root = self._deadline_plugin.GetProcessEnvironmentVariable(
-            "ProjectRoot"
-        )
+        project_root = get_project_root(self._deadline_plugin)
 
         # Resolve any `{ProjectRoot}` tokens in the environment
         if project_root:
@@ -758,7 +990,6 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
                 self._deadline_plugin.FailRender("Could not find executable path to resolve relative path.")
 
             # Find executable root
-            import re
             engine_dir = re.findall("([\s\S]*.Engine)", self._executable_path)
             if not engine_dir:
                 self._deadline_plugin.FailRender("Could not find executable Engine directory.")
@@ -797,6 +1028,16 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
                 "-stdout",
                 "-allowstdoutlogverbosity",
             ]
+        )
+
+        startup_args = add_user_dir(
+            add_render_offscreen(
+                startup_args,
+                StringUtils.ParseBoolean(
+                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
+                ),
+            ),
+            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
         )
 
         self._deadline_plugin.LogInfo(

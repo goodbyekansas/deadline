@@ -41,11 +41,11 @@ FString GetExecutablePathWithDesiredVariant()
 void UDeadlineJobPreset::SetupPluginInfo()
 {
 	// Set default values good for most users
-	if (!JobPresetStruct.PluginInfo.FindKey("Executable"))
+	if (!JobPresetStruct.PluginInfo.Contains("Executable"))
 	{
 		JobPresetStruct.PluginInfo.Add("Executable", GetExecutablePathWithDesiredVariant());
 	}
-	if (!JobPresetStruct.PluginInfo.FindKey("ProjectFile"))
+	if (!JobPresetStruct.PluginInfo.Contains("ProjectFile"))
 	{
 		FString ProjectPath = FPaths::GetProjectFilePath();
 
@@ -59,7 +59,7 @@ void UDeadlineJobPreset::SetupPluginInfo()
 		
 		JobPresetStruct.PluginInfo.Add("ProjectFile", ProjectPath);
 	}
-	if (!JobPresetStruct.PluginInfo.FindKey("CommandLineArguments"))
+	if (!JobPresetStruct.PluginInfo.Contains("CommandLineArguments"))
 	{
 		JobPresetStruct.PluginInfo.Add("CommandLineArguments","-log");
 	}
