@@ -6,6 +6,9 @@ Setup
 
 This setup guide demonstrates how to enable and set up the Deadline plugin.
 
+The plugins work with Unreal Engine 5.5 to 5.8. On engines before 5.8, Movie Render Graph jobs render to the output of their
+graph and ignore the Deadline output overrides, and before 5.6 their Globals nodes add nothing to the command line of the render.
+
 Building the plugins
 --------------------
 

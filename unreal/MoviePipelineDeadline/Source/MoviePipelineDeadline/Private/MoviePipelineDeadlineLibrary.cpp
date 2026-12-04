@@ -4,7 +4,10 @@
 
 #include "Graph/MovieGraphConfig.h"
 #include "Graph/MovieGraphNode.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
 #include "MoviePipelineBasicConfig.h"
+#endif
 #include "MoviePipelinePrimaryConfig.h"
 #include "MoviePipelineQueue.h"
 #include "MoviePipelineSetting.h"
@@ -23,10 +26,12 @@ UMovieGraphConfig* UMoviePipelineDeadlineLibrary::GetGraphConfig(UMoviePipelineE
 	{
 		return Job->GetGraphPreset();
 	}
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
 	if (Job->IsUsingBasicConfiguration() && Job->GetBasicConfig())
 	{
 		return UMoviePipelineBasicConfig::GenerateGraph(Job->GetBasicConfig(), GetTransientPackage());
 	}
+#endif
 	return nullptr;
 }
 
@@ -57,6 +62,8 @@ void UMoviePipelineDeadlineLibrary::GetNewProcessArguments(
 			return;
 		}
 
+		// Graph nodes can add arguments since Unreal Engine 5.6
+#if !UE_VERSION_OLDER_THAN(5, 6, 0)
 		// Only nodes on the Globals branch add arguments. CDOs are included, so nodes that add
 		// arguments by default count even when the graph doesn't have them.
 		TArray<UClass*> SettingNodeClasses = UE::MovieRenderPipeline::FindMoviePipelineSettingClasses(UMovieGraphSettingNode::StaticClass(), false);
@@ -72,6 +79,7 @@ void UMoviePipelineDeadlineLibrary::GetNewProcessArguments(
 
 			GlobalsNode->BuildNewProcessCommandLineArgsImpl(OutUrlParams, OutCommandLineArgs, OutDeviceProfileCVars, OutExecCmds);
 		}
+#endif
 		return;
 	}
 

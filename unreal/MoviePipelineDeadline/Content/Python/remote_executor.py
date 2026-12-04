@@ -483,7 +483,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # movie pipeline game mode like Unreal's own executor does, and get
         # their graph's game mode when the render loads the map.
         game_override_class = None
-        if not (new_job.is_using_graph_configuration() or new_job.is_using_basic_configuration()):
+        if not (new_job.is_using_graph_configuration() or utils.is_using_basic_configuration(new_job)):
             for setting in new_job.get_configuration().get_all_settings():
                 if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
                     # Unreal Engine 5.5 deprecated game_mode_override, which is

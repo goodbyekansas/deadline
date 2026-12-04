@@ -269,8 +269,7 @@ def update_render_output(job, output_dir=None, output_filename=None):
         update_graph_output(job.get_graph_preset(), output_dir, output_filename)
         return
 
-    # Jobs with a Basic configuration, the default since Unreal Engine 5.8
-    if job.is_using_basic_configuration():
+    if is_using_basic_configuration(job):
         basic_config = job.get_basic_config()
         if output_dir:
             basic_config.output_directory = unreal.DirectoryPath(output_dir)
@@ -295,6 +294,17 @@ def update_render_output(job, output_dir=None, output_filename=None):
         output_setting.file_name_format = output_filename
 
 
+def is_using_basic_configuration(job):
+    """
+    Returns whether a job uses a Basic configuration, the default for new jobs
+    since Unreal Engine 5.8. Older engines don't have it.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :return: bool
+    """
+    return hasattr(job, "is_using_basic_configuration") and job.is_using_basic_configuration()
+
+
 # Global Output Settings nodes added by update_graph_output, by graph path
 _graph_output_nodes = {}
 
@@ -313,6 +323,14 @@ def update_graph_output(graph, output_dir=None, output_filename=None):
     :param str output_dir: Output directory for renders
     :param str output_filename: Output filename format
     """
+    # insert_before is new in Unreal Engine 5.8
+    if not hasattr(graph, "insert_before"):
+        unreal.log_warning(
+            "The output overrides of Movie Render Graph jobs need Unreal Engine 5.8 or newer. "
+            "The job renders to the output of its graph."
+        )
+        return
+
     if output_dir:
         # Reuse the node added for an earlier task of this job, unless the
         # graph was reloaded or the node removed since
