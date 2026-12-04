@@ -22,7 +22,7 @@ Label=RPC Process Wait time
 Category=Options
 Index=2
 Default=300
-Description=The amount of seconds the RPC process should wait for a connection from Unreal
+Description=The amount of seconds the RPC process should wait for a connection from Unreal. This includes loading the project and compiling shaders, which take longer the first time a worker renders a project
 
 [RenderOffscreen]
 Type=boolean

@@ -11,7 +11,7 @@ from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
 from deadline_menus import DeadlineToolBarMenu
 from deadline_utils import get_deadline_info_from_preset
-from remote_executor import fill_empty_paths, remove_local_arguments
+from remote_executor import fill_empty_paths, leave_out_arguments, remove_local_arguments
 
 # Third Party
 import unreal
@@ -82,9 +82,8 @@ def _execute_submission(args):
 
     unreal.log("Executing job submission")
 
-    job_info, plugin_info = get_deadline_info_from_preset(
-        job_preset=unreal.load_asset(args.submission_job_preset)
-    )
+    submission_preset = unreal.load_asset(args.submission_job_preset)
+    job_info, plugin_info = get_deadline_info_from_preset(job_preset=submission_preset)
 
     # Due to some odd behavior in how Unreal passes string to the argparse,
     # it adds extra quotes to the string, so we will strip the quotes out to get
@@ -119,6 +118,11 @@ def _execute_submission(args):
         in_process_executor_settings.additional_command_line_arguments.split(
             " "
         )
+    )
+    # Plugin binaries older than the Python don't have the property
+    command_args = leave_out_arguments(
+        command_args,
+        getattr(submission_preset.job_preset_struct, "editor_arguments_to_leave_out", []),
     )
 
     # Build out custom queue command that will be used to render the queue on

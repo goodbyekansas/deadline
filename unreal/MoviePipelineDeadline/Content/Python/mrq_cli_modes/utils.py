@@ -305,6 +305,35 @@ def is_using_basic_configuration(job):
     return hasattr(job, "is_using_basic_configuration") and job.is_using_basic_configuration()
 
 
+def get_output_directory(job):
+    """
+    Returns the output directory a job renders to, before Unreal resolves its
+    {tokens}: the Deadline output directory override, or else the one of the
+    job's configuration
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :return: str, empty when the job has none
+    """
+    override = getattr(job, "output_directory_override", None)
+    if override and override.path:
+        return override.path
+
+    if is_using_basic_configuration(job):
+        return job.get_basic_config().output_directory.path
+
+    if job.is_using_graph_configuration():
+        context = unreal.MovieGraphTraversalContext()
+        context.job = job
+        evaluated_graph, _ = job.get_graph_preset().create_flattened_graph(context)
+        output_settings = evaluated_graph and evaluated_graph.get_setting_for_branch(
+            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
+        )
+        return output_settings.output_directory.path if output_settings else ""
+
+    output_setting = job.get_configuration().find_setting_by_class(unreal.MoviePipelineOutputSetting)
+    return output_setting.output_directory.path if output_setting else ""
+
+
 # Global Output Settings nodes added by update_graph_output, by graph path
 _graph_output_nodes = {}
 

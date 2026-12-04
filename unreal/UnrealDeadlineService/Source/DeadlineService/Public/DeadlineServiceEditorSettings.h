@@ -56,4 +56,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, config, Category = "Deadline")
 	FString DesiredExecutableVariant = "-Cmd";
 
+	/**
+	* Show Deadline > Submit Deadline Job, which submits a Deadline job preset as it is. Movie Render Queue renders are
+	* submitted from the Movie Render Queue window instead. Takes effect when the editor starts.
+	*/
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, config, Category = "Deadline")
+	bool bShowSubmitJobMenu = false;
+
 };
