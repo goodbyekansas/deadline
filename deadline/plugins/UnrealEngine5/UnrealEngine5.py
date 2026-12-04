@@ -147,6 +147,9 @@ class UnrealEnginePlugin(DeadlinePlugin):
         # The Perforce workspace synced for the current job, if any
         self._perforce_workspace = None
 
+        # Fails tasks on errors in Unreal's output
+        self.error_handler = UnrealErrorHandler(self)
+
         # set the plugin to commandline mode by default. This will launch the
         # editor and wait for the process to exit. There is no communication
         # with the deadline process.
@@ -478,6 +481,57 @@ class UnrealEnginePlugin(DeadlinePlugin):
             return startup_dir.replace("\\", "/")
 
 
+class UnrealErrorHandler:
+    """
+    Fails the task on Python errors in Unreal's output
+
+    Unreal logs a Python traceback one line at a time. The task fails on the
+    line with the exception, which says what went wrong, with the traceback
+    after it. The last Movie Render Queue error is added, since Movie Render
+    Queue often reports why a render stopped only there.
+    """
+
+    def __init__(self, deadline_plugin):
+        self._deadline_plugin = deadline_plugin
+        self._traceback = []
+        self.last_render_error = ""
+
+    def add_handlers(self, process):
+        """
+        Adds the stdout handlers to a managed process
+
+        :param process: ManagedProcess
+        """
+        process.AddStdoutHandlerCallback(
+            "LogPython: Error: (.*)"
+        ).HandleCallback += lambda: self._handle_python_error(process.GetRegexMatch(1))
+        process.AddStdoutHandlerCallback(
+            "LogMovieRenderPipeline: Error: (.*)"
+        ).HandleCallback += lambda: self._handle_render_error(process.GetRegexMatch(1))
+
+    def fail_render(self, message):
+        """
+        Fails the task, with the last Movie Render Queue error
+
+        :param str message: Why the task failed
+        """
+        if self.last_render_error:
+            message = f"{message}\n\nLast Movie Render Queue error: {self.last_render_error}"
+        self._deadline_plugin.FailRender(message)
+
+    def _handle_python_error(self, line):
+        if line.startswith(("Traceback (most recent call last)", " ", "During handling", "The above exception")) or not line.strip():
+            self._traceback.append(line)
+            return
+        message = "\n".join([line, ""] + self._traceback) if self._traceback else line
+        self._traceback = []
+        self.fail_render(message)
+
+    def _handle_render_error(self, line):
+        self.last_render_error = line
+        self._deadline_plugin.LogWarning(line)
+
+
 class UnrealEngineManagedProcess(ManagedProcess):
     """
     Process for executing and managing an unreal jobs.
@@ -550,9 +604,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
 
         # Set the stdout handlers.
 
-        self.AddStdoutHandlerCallback(
-            "LogPython: Error:.*"
-        ).HandleCallback += self._handle_stdout_error
+        self._deadline_plugin.error_handler.add_handlers(self)
         self.AddStdoutHandlerCallback(
             "Warning:.*"
         ).HandleCallback += self._handle_stdout_warning
@@ -586,10 +638,6 @@ class UnrealEngineManagedProcess(ManagedProcess):
     def _handle_stdout_warning(self):
         self._deadline_plugin.LogWarning(self.GetRegexMatch(0))
 
-    # Callback for when a line of stdout contains an ERROR message.
-    def _handle_stdout_error(self):
-        self._deadline_plugin.FailRender(self.GetRegexMatch(0))
-
     def render_task(self):
         """
         Render a task
@@ -598,6 +646,9 @@ class UnrealEngineManagedProcess(ManagedProcess):
         # Fail the render is we do not have a manager running
         if not self._deadline_rpc_manager:
             self._deadline_plugin.FailRender("No rpc manager was running!")
+
+        # Only errors of this task explain why it failed
+        self._deadline_plugin.error_handler.last_render_error = ""
 
         # Start a timer to monitor the process time
         start_time = time.time()
@@ -628,12 +679,16 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 self._deadline_plugin.FlushMonitoredManagedProcessStdout(
                     self._name
                 )
+                # Fails the task when Unreal exited, for example after a crash
+                self._deadline_plugin.VerifyMonitoredManagedProcess(self._name)
                 time.sleep(2)
             else:
 
                 # Fail the render after waiting too long
                 self._deadline_plugin.FailRender(
-                    "A connection was not established with an unreal process"
+                    f"Unreal didn't start the render within {self._process_wait_time} seconds. When it was still "
+                    "loading the project or compiling shaders, raise RPC Process Wait time in the UnrealEngine5 "
+                    "plugin settings."
                 )
 
         # if we are connected, wait till the process task is marked as
@@ -643,6 +698,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
         ):
             # Keep flushing stdout
             self._deadline_plugin.FlushMonitoredManagedProcessStdout(self._name)
+            time.sleep(0.5)
 
         # Flush one last time
         self._deadline_plugin.FlushMonitoredManagedProcessStdout(self._name)
@@ -826,6 +882,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
         self.AddStdoutHandlerCallback(
             ".*Progress: (\d+)%.*"
         ).HandleCallback += self._handle_progress
+        self._deadline_plugin.error_handler.add_handlers(self)
 
         # Get the current frames for the task
         current_task_frames = self._deadline_plugin.GetCurrentTask().TaskFrameString
