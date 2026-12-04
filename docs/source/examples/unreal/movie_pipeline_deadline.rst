@@ -112,7 +112,8 @@ submitted with the project's default preset, or with an empty preset when the
 project has none, and get no output overrides. Add the sequence to the queue
 again to get the Deadline settings.
 
-A preset can leave **Executable** and **ProjectFile** in its plugin info empty.
+A preset can leave **Executable** and **ProjectFile** in its plugin info empty,
+and new presets start with them empty.
 Jobs then use the editor and project of the user who submits them, so one
 preset works for everyone, whatever their install path. This works the same for
 Submit Movie Render Queue Asset, below.
