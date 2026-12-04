@@ -12,7 +12,7 @@ import unreal
 
 from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
-from deadline_utils import get_deadline_info_from_preset
+from deadline_utils import fill_empty_paths, get_deadline_info_from_preset
 import perforce_job
 from mrq_cli_modes import utils
 
@@ -34,29 +34,6 @@ def remove_local_arguments(arguments):
     return re.sub(
         rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
     )
-
-
-def fill_empty_paths(plugin_info):
-    """
-    Fills in an empty Executable and ProjectFile in a job's plugin info
-
-    A preset can leave them empty, so the same preset works for everyone.
-    Those jobs use the editor and project of the user who submits them,
-    like a new preset does.
-
-    :param dict plugin_info: The job's plugin info, changed in place
-    :raises RuntimeError: When there is no value to fill in
-    """
-    default_plugin_info = (
-        unreal.get_default_object(unreal.DeadlineJobPreset)
-        .get_editor_property("job_preset_struct")
-        .get_editor_property("plugin_info")
-    )
-    for key in ("Executable", "ProjectFile"):
-        if not plugin_info.get(key):
-            plugin_info[key] = default_plugin_info.get(key, "")
-        if not plugin_info[key]:
-            raise RuntimeError(f"Could not find a value for `{key}` in the job's plugin info.")
 
 
 def output_directory_problem(directory):
