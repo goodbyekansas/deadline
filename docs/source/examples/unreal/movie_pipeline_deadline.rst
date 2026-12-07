@@ -343,6 +343,11 @@ folder of its copy of the project.
        read-only share. Give it a writable folder with ``-UserDir=<folder>``,
        which workers get from the plugin setting **Local folder for Saved and
        Intermediate**.
+   * - ``The job has nothing to render``
+     - The job has no Movie Render Queue job in it, for example because it was
+       submitted with **Deadline > Submit Deadline Job** or by an older version
+       of the plugin. Submit it with Render (Remote) or Submit Movie Render Queue
+       Asset.
    * - ``... is not a Deadline job, it is submitted with ...``
      - The job is a plain Movie Render Queue job. It still renders, with the
        project's default preset or the submitter's batch name and remote preset,

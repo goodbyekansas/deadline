@@ -168,19 +168,25 @@ class MRQRender(BaseRPC):
                 filename_format_override=filename_format if filename_format else None
             )
 
-        if self._get_sequence_data():
-            render_data = json.loads(self._get_sequence_data())
-            sequence = render_data.get("sequence_name")
-            level = render_data.get("level_name")
-            mrq_preset = render_data.get("mrq_preset_name")
-            return self.render_sequence(
-                sequence,
-                level,
-                mrq_preset,
-                shots,
-                output_dir_override=output_dir if output_dir else None,
-                filename_format_override=filename_format if filename_format else None
+        if not self._get_sequence_data():
+            self.proxy.fail_render(
+                "The job has nothing to render: its Extra Info has no serialized_pipeline, queue_name or "
+                "sequence_render. Submit it with Render (Remote) or Submit Movie Render Queue Asset."
             )
+            return
+
+        render_data = json.loads(self._get_sequence_data())
+        sequence = render_data.get("sequence_name")
+        level = render_data.get("level_name")
+        mrq_preset = render_data.get("mrq_preset_name")
+        return self.render_sequence(
+            sequence,
+            level,
+            mrq_preset,
+            shots,
+            output_dir_override=output_dir if output_dir else None,
+            filename_format_override=filename_format if filename_format else None
+        )
 
     def render_queue(
         self,
