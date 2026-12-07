@@ -12,7 +12,7 @@ This section explains how to use the **Movie Pipeline Deadline** plugin to submi
 
 .. warning::
     This documentation assumes that you have enabled the **Deadline Service** plugin
-    and created a **Deadline Preset Library** for job submissions. If you have not, it is recommended that you read the documentation first before proceeding.
+    and created a **Deadline Job Preset**, see :doc:`/source/unreal/02-quickstart`.
 
 Enabling the Plugin
 -------------------
@@ -69,6 +69,34 @@ There are two ways to submit from the editor:
 Render (Remote) can also be run from a command prompt on your machine, see
 `Rendering a level without opening it`_.
 
+Make your jobs Deadline jobs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both ways submit the jobs of a Movie Render Queue. Only *Deadline jobs* have
+their own Deadline settings: a batch name, a job preset, preset overrides and
+the output overrides. A plain Movie Render Queue job still renders, but with a
+preset it didn't choose: the project's **Default Job Preset** for Render
+(Remote), or the remote preset of Submit Movie Render Queue Asset. Everything
+that preset sets, such as the pool or **Editor Arguments To Leave Out**, still
+applies, but the job gets no output overrides, and the submit log warns
+``... is not a Deadline job``.
+
+A job's kind is decided when its sequence is added to the queue, and is saved
+with the queue and queue assets. To make sure you get Deadline jobs:
+
+#. Check **Default Executor Job** in **Edit > Project Settings > Movie Render
+   Pipeline**. It must be *MoviePipelineDeadlineExecutorJob*. While a project
+   still has Unreal's default there, the plugin sets it for every editor
+   session, so you only need to change it when the project chose another job
+   class.
+#. Add the sequence in the Movie Render Queue window with **+ Render**.
+#. Select the job. A Deadline job has a **Deadline** section in the details
+   panel, with **Batch Name** and **Job Preset**. A plain job doesn't.
+
+Queues and queue assets saved with plain jobs keep them. Remove those jobs, add
+their sequences again, set their configuration and Deadline settings, and save
+the queue asset again.
+
 Render (Remote)
 ~~~~~~~~~~~~~~~
 
@@ -106,17 +134,9 @@ in a new process. This needs plugin binaries built from this version of the
 plugin, see :doc:`/source/unreal/01-setup`. With older binaries, graph jobs render
 without these arguments.
 
-Jobs in the queue that are plain Movie Render Queue jobs, added before the
-project used the Deadline executor job, have no **Deadline** settings. They are
-submitted with the project's default preset, or with an empty preset when the
-project has none, and get no output overrides. Add the sequence to the queue
-again to get the Deadline settings.
-
-You can tell the two kinds of jobs apart in the details panel: a Deadline job
-has a **Deadline** section with its batch name, preset and overrides. New jobs
-are Deadline jobs when **Default Executor Job** in **Edit > Project Settings >
-Movie Render Pipeline** is *MoviePipelineDeadlineExecutorJob*. While a project
-still has Unreal's default there, the plugin sets it for the editor session.
+Plain Movie Render Queue jobs in the queue are submitted with the project's
+default preset, or with an empty preset when the project has none, and get no
+output overrides, see `Make your jobs Deadline jobs`_.
 
 A preset can leave **Executable** and **ProjectFile** in its plugin info empty,
 and new presets start with them empty.
@@ -191,9 +211,9 @@ Submit Movie Render Queue Asset
     .. note::
         For a detailed explanation on these settings, see the `Demo`_ video below.
 
-Plain Movie Render Queue jobs in the queue asset, see above, are submitted with
-the batch name and remote preset of the submission, so older queue assets don't
-need to be made again.
+Plain Movie Render Queue jobs in the queue asset are submitted with the batch
+name and remote preset of the submission, so older queue assets still render.
+To give each job its own settings, see `Make your jobs Deadline jobs`_.
 
 In the Monitor you first see one job named after the queue asset, or after the
 submission preset's job name. Its command line contains
@@ -240,8 +260,8 @@ Good habits
 Some things the checks can't catch:
 
 - **Use Deadline jobs.** Jobs without a **Deadline** section render with a
-  preset they didn't choose and without output overrides. Add their sequences
-  to the queue again, see `Render (Remote)`_.
+  preset they didn't choose and without output overrides, see `Make your jobs
+  Deadline jobs`_.
 - **Give the project one Default Job Preset**, set in **Edit > Project Settings
   > Plugins > Movie Pipeline Deadline**, and leave its **Executable** and
   **ProjectFile** empty unless every job must use the same paths. Jobs then only
@@ -318,8 +338,7 @@ folder of its copy of the project.
    * - ``... is not a Deadline job, it is submitted with ...``
      - The job is a plain Movie Render Queue job. It still renders, with the
        project's default preset or the submitter's batch name and remote preset,
-       but without settings of its own. Add its sequence to the queue again and
-       save the queue, see `Render (Remote)`_.
+       but without settings of its own, see `Make your jobs Deadline jobs`_.
    * - An error from a plugin or script that only you have, often with a path
        to your own user folder
      - Your editor was started with arguments that load it, and jobs inherit
