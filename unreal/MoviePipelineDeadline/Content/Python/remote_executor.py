@@ -26,14 +26,18 @@ def remove_local_arguments(arguments):
     not run on the farm. Start commands for renders go through the MRQ
     settings instead. An editor that submits from a command prompt, with
     -run=pythonscript -script=..., would submit the job again on the worker,
-    and its -nullrhi would leave the worker without a renderer.
+    and its -nullrhi would leave the worker without a renderer. A -UserDir,
+    with the virtual texture cache that goes with it, is a folder of the
+    submitting machine, and workers choose their own.
 
     :param str arguments: Command line arguments
-    :return: The arguments without -execcmds, -run, -script and -nullrhi
+    :return: The arguments without -execcmds, -run, -script, -nullrhi,
+        -UserDir and the virtual texture cache path
     """
     value = r"""=("[^"]*"|'[^']*'|\S+)"""
+    texture_cache = r"""("-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=[^"]*"|-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=\S+)"""
     return re.sub(
-        rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
+        rf"-(execcmds|run|script|userdir){value}|-nullrhi\b|{texture_cache}", "", arguments, flags=re.IGNORECASE
     )
 
 

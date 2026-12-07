@@ -156,7 +156,9 @@ out plugins in a user's home folder, such as ``C:\Users\<name>`` or
 arguments that were left out. Arguments in the preset's own
 **CommandLineArguments** are always kept. ``-execcmds``, ``-run``, ``-script``
 and ``-nullrhi`` are always left out, since they would run your editor's
-scripts or submit the job again on the worker.
+scripts or submit the job again on the worker. So is ``-UserDir``, since
+workers write to a folder of their own, see the Deadline plugin's **Local
+folder for Saved and Intermediate**.
 
 Rendering a level without opening it
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
