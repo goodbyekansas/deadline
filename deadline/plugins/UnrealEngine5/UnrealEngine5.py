@@ -70,6 +70,34 @@ def add_user_dir(arguments, user_dir):
     )
 
 
+def get_user_dir(deadline_plugin, project_file):
+    """
+    Returns the folder Unreal writes Saved and Intermediate to on this worker
+
+    Workers often render a project they can't or shouldn't write to, such as
+    a shared copy that many workers render at the same time. Unreal then
+    can't save the files it needs, like the manifest of the render.
+
+    :param deadline_plugin: The plugin instance
+    :param project_file: Path of the .uproject
+    :return: str, or empty when the setting is turned off
+    """
+    template = deadline_plugin.GetConfigEntryWithDefault("UnrealUserDir", "~/DeadlineUnreal/{worker}/{project}")
+    if not template.strip():
+        return ""
+    try:
+        return os.path.expanduser(
+            perforce_sync.fill_template(
+                template,
+                "Local folder for Saved and Intermediate",
+                worker=perforce_sync.safe_name(deadline_plugin._worker_name()),
+                project=perforce_sync.safe_name(Path(str(project_file)).stem),
+            )
+        )
+    except ValueError as err:
+        deadline_plugin.FailRender(str(err))
+
+
 def native_executable(executable):
     """
     Points an Unreal executable at the binaries for the worker's platform
@@ -410,16 +438,12 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         Uses a shared copy of the project instead of a workspace of our own
 
-        Something else keeps the shared copy synced. Unreal writes Saved and
-        Intermediate to a local folder per worker, because many workers render
-        from the shared copy at the same time.
+        Something else keeps the shared copy synced. Many workers render from
+        it at the same time, each writing Saved and Intermediate to its own
+        local folder, see get_user_dir.
 
         :param str changelist: Changelist the job was submitted from
         """
-        source = (
-            self.GetPluginInfoEntryWithDefault("PerforceStream", "")
-            or self.GetPluginInfoEntryWithDefault("PerforceDepotPath", "")
-        )
         try:
             root = perforce_sync.use_shared_copy(
                 executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
@@ -436,19 +460,10 @@ class UnrealEnginePlugin(DeadlinePlugin):
                 ).strip(),
                 log=self.LogInfo,
             )
-            user_dir = os.path.expanduser(
-                perforce_sync.fill_template(
-                    self.GetConfigEntryWithDefault("PerforceSharedUserDir", "~/DeadlineUnreal/{worker}"),
-                    "Local folder for Saved and Intermediate",
-                    worker=perforce_sync.safe_name(self._worker_name()),
-                    source=perforce_sync.safe_name(source),
-                )
-            )
         except Exception as err:
             self.FailRender(f"Could not use the shared copy of the project: {err}")
 
         self.SetProcessEnvironmentVariable("ProjectRoot", root)
-        self.SetProcessEnvironmentVariable("UnrealUserDir", user_dir)
         self.LogInfo(f"Using the shared copy `{root}` at changelist {changelist}")
 
     def _revert_perforce(self):
@@ -809,7 +824,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
                     self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
                 ),
             ),
-            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
+            get_user_dir(self._deadline_plugin, uproject),
         )
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
 
@@ -1037,7 +1052,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
                     self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
                 ),
             ),
-            self._deadline_plugin.GetProcessEnvironmentVariable("UnrealUserDir"),
+            get_user_dir(self._deadline_plugin, project_file),
         )
 
         self._deadline_plugin.LogInfo(

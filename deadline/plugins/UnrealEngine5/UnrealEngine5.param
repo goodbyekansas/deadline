@@ -32,6 +32,14 @@ Index=3
 Default=True
 Description=Start Unreal with -RenderOffscreen, so it renders without opening a window. Workers without a display, or running as a service, need it. Turn it off to see Unreal's window while it renders.
 
+[UnrealUserDir]
+Type=String
+Label=Local folder for Saved and Intermediate
+Category=Options
+Index=4
+Default=~/DeadlineUnreal/{worker}/{project}
+Description=Unreal writes the project's Saved and Intermediate folders and its virtual texture cache here (-UserDir) instead of into the project, which workers often can't write to or share with other workers. {worker} is the worker name and {project} the project's name. Leave empty to write into the project.
+
 [PerforceExecutable]
 Type=String
 Label=p4 executable
@@ -79,11 +87,3 @@ Category=Perforce
 Index=5
 Default=
 Description=Name of the workspace that keeps the shared copy synced, e.g. share_{source}. Workers check its changelist and fail jobs that were submitted from another one.
-
-[PerforceSharedUserDir]
-Type=String
-Label=Local folder for Saved and Intermediate
-Category=Perforce
-Index=6
-Default=~/DeadlineUnreal/{worker}
-Description=When rendering from the shared copy, Unreal writes Saved and Intermediate here (-UserDir) instead of into the shared project. {worker} is the worker name and {source} the stream or depot path.
