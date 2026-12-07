@@ -120,10 +120,14 @@ The output overrides work for all three kinds of jobs: a classic preset, a Movie
 Render Graph and the Basic configuration that new jobs get in Unreal Engine 5.8.
 For a graph, the worker puts the output folder on a Global Output Settings node
 in front of the graph's output and the file name format on every file output
-node, in memory only, so the graph asset itself is not changed. Graph and Basic
-jobs show their output folder in the Monitor, and jobs with a classic preset
-their files. For Basic jobs this needs plugin binaries built from this version
-of the plugin.
+node, in memory only, so the graph asset itself is not changed.
+
+The Monitor's **View Output** and **Explore Output** work as soon as a job is
+submitted. Jobs with a classic preset show their files, such as
+``shot.####.exr`` and ``shot.mov``, and graph and Basic jobs their output
+folder. Workers update them with the files they write, since the
+``{version}`` and time tokens can resolve differently by then. For Basic jobs
+this needs plugin binaries built from this version of the plugin.
 
 Jobs that are unchecked in the queue are not submitted.
 

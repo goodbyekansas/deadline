@@ -382,86 +382,16 @@ class MRQRender(BaseRPC):
                 output_settings = shot_params.job.get_configuration().find_or_add_setting_by_class(
                     unreal.MoviePipelineOutputSetting
                 )
-
-                resolve_params = unreal.MoviePipelineFilenameResolveParams()
-
-                # Set the camera name from the shot data
-                resolve_params.camera_name_override = shot_params.shot_data[
-                    0
-                ].shot.inner_name
-
-                # set the shot name from the shot data
-                resolve_params.shot_name_override = shot_params.shot_data[
-                    0
-                ].shot.outer_name
-
-                # Get the zero padding configuration
-                resolve_params.zero_pad_frame_number_count = (
-                    output_settings.zero_pad_frame_numbers
-                )
-
-                # Update the formatting of frame numbers based on the padding.
-                # Deadline uses # (* padding) to display the file names in a job
-                resolve_params.file_name_format_overrides[
-                    "frame_number"
-                ] = "#" * int(output_settings.zero_pad_frame_numbers)
-
-                # Update the extension
-                resolve_params.file_name_format_overrides["ext"] = ext
-
-                # Set the job on the resolver
-                resolve_params.job = shot_params.job
-
-                # Set the initialization time on the resolver
-                resolve_params.initialization_time = (
-                    unreal.MoviePipelineLibrary.get_job_initialization_time(
-                        shot_params.pipeline
-                    )
-                )
-
-                # Set the shot overrides
-                resolve_params.shot_override = shot_params.shot_data[0].shot
-
-                combined_path = unreal.Paths.combine(
-                    [
+                file_patterns.update(
+                    utils.resolve_output_file(
+                        shot_params.job,
+                        shot_params.shot_data[0].shot,
+                        ext,
                         output_settings.output_directory.path,
                         output_settings.file_name_format,
-                    ]
-                )
-
-                # Resolve the paths
-                # The returned values are a tuple with the resolved paths as the
-                # first index. Get the paths and add it to a list
-                (
-                    path,
-                    _,
-                ) = unreal.MoviePipelineLibrary.resolve_filename_format_arguments(
-                    combined_path, resolve_params
-                )
-
-                # Make sure we are getting the right type from resolved
-                # arguments
-                if isinstance(path, str):
-                    # Sanitize the paths
-                    path = os.path.normpath(path).replace("\\", "/")
-                    file_patterns.add(path)
-
-                elif isinstance(path, list):
-
-                    file_patterns.update(
-                        set(
-                            [
-                                os.path.normpath(p).replace("\\", "/")
-                                for p in path
-                            ]
-                        )
+                        unreal.MoviePipelineLibrary.get_job_initialization_time(shot_params.pipeline),
                     )
-
-                else:
-                    raise RuntimeError(
-                        f"Expected the shot file paths to be a "
-                        f"string or list but got: {type(path)}"
-                    )
+                )
 
         if file_patterns:
             unreal.log(f'Updating remote filenames: {", ".join(file_patterns)}')
@@ -485,17 +415,13 @@ class MRQRender(BaseRPC):
         if not self._progress_tick_handle:
             self._progress_tick_handle = unreal.register_slate_post_tick_callback(self._report_progress)
 
-        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
-        if library:
-            graph = library.get_graph_config(job)
-        else:
-            graph = job.get_graph_preset() if job.is_using_graph_configuration() else None
+        graph = utils.get_graph_config(job)
         if not graph:
             return
 
         # Reporting the output must never fail the render
         try:
-            directory = self._resolve_graph_output_directory(job, graph)
+            directory = utils.resolve_graph_output_directory(job, graph)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output directory: {err}")
             return
@@ -504,50 +430,6 @@ class MRQRender(BaseRPC):
             directory = os.path.normpath(directory).replace("\\", "/")
             unreal.log(f"Updating remote output directory: {directory}")
             self.proxy.update_job_output_directories([directory])
-
-    @staticmethod
-    def _resolve_graph_output_directory(job, graph):
-        """
-        Resolves the output directory of a Movie Render Graph job
-
-        Unreal's own resolve_output_directory_from_job fails for graph jobs
-        in Unreal Engine 5.8, because it resolves the version number before
-        it sets the evaluated graph. This does the same in working order.
-
-        :param job: Movie pipeline executor job using a graph
-        :param graph: The graph the job renders with
-        :return: Output directory or an empty string
-        """
-        context = unreal.MovieGraphTraversalContext()
-        context.job = job
-        evaluated_graph, error = graph.create_flattened_graph(
-            context
-        )
-        if not evaluated_graph:
-            unreal.log_warning(f"Could not evaluate the render graph: {error}")
-            return ""
-
-        output_settings = evaluated_graph.get_setting_for_branch(
-            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
-        )
-        if not output_settings:
-            return ""
-
-        params = unreal.MovieGraphFilenameResolveParams()
-        params.job = job
-        params.evaluated_config = evaluated_graph
-        params.initialization_time = unreal.MathLibrary.utc_now()
-        identifier = params.render_data_identifier
-        identifier.root_branch_name = "Globals"
-        params.render_data_identifier = identifier
-        params.version = unreal.MovieGraphLibrary.resolve_version_number(
-            params, False
-        )
-
-        directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(
-            output_settings.output_directory.path, params
-        )
-        return directory
 
     def _report_progress(self, delta_seconds):
         """

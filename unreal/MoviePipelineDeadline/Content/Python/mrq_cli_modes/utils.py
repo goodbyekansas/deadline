@@ -1,5 +1,7 @@
 # Copyright Epic Games, Inc. All Rights Reserved
 
+import os
+
 import unreal
 
 from getpass import getuser
@@ -332,6 +334,152 @@ def get_output_directory(job):
 
     output_setting = job.get_configuration().find_setting_by_class(unreal.MoviePipelineOutputSetting)
     return output_setting.output_directory.path if output_setting else ""
+
+
+# File extensions of Movie Render Queue's output settings, by class name. The
+# command line encoder takes its extension from the project settings.
+OUTPUT_EXTENSIONS = {
+    "MoviePipelineImageSequenceOutput_EXR": "exr",
+    "MoviePipelineImageSequenceOutput_PNG": "png",
+    "MoviePipelineImageSequenceOutput_JPG": "jpg",
+    "MoviePipelineImageSequenceOutput_BMP": "bmp",
+    "MoviePipelineAppleProResOutput": "mov",
+    "MoviePipelineAvidDNxOutput": "mxf",
+    "MoviePipelineMP4EncoderOutput": "mp4",
+}
+VIDEO_EXTENSIONS = ("mov", "mxf", "mp4")
+
+
+def get_graph_config(job):
+    """
+    Returns the Movie Render Graph a job renders with
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :return: unreal.MovieGraphConfig, or None for a classic configuration
+    """
+    # The plugin's C++ library also covers Basic configurations
+    library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
+    if library:
+        return library.get_graph_config(job)
+    return job.get_graph_preset() if job.is_using_graph_configuration() else None
+
+
+def resolve_graph_output_directory(job, graph, directory=None):
+    """
+    Resolves the output directory of a Movie Render Graph job
+
+    Unreal's own resolve_output_directory_from_job fails for graph jobs
+    in Unreal Engine 5.8, because it resolves the version number before
+    it sets the evaluated graph. This does the same in working order.
+
+    :param job: Movie pipeline executor job using a graph
+    :param graph: The graph the job renders with
+    :param str directory: Directory to resolve instead of the graph's own
+    :return: Output directory or an empty string
+    """
+    context = unreal.MovieGraphTraversalContext()
+    context.job = job
+    evaluated_graph, error = graph.create_flattened_graph(context)
+    if not evaluated_graph:
+        unreal.log_warning(f"Could not evaluate the render graph: {error}")
+        return ""
+
+    if not directory:
+        output_settings = evaluated_graph.get_setting_for_branch(
+            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
+        )
+        if not output_settings:
+            return ""
+        directory = output_settings.output_directory.path
+
+    params = unreal.MovieGraphFilenameResolveParams()
+    params.job = job
+    params.evaluated_config = evaluated_graph
+    params.initialization_time = unreal.MathLibrary.utc_now()
+    identifier = params.render_data_identifier
+    identifier.root_branch_name = "Globals"
+    params.render_data_identifier = identifier
+    params.version = unreal.MovieGraphLibrary.resolve_version_number(params, False)
+
+    directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(directory, params)
+    return directory
+
+
+def resolve_output_file(job, shot, extension, directory, file_name_format, initialization_time=None):
+    """
+    Resolves the files a classic job writes for a shot, with # for the frame
+    number like Deadline shows image sequences
+
+    :param job: unreal.MoviePipelineExecutorJob with a classic configuration
+    :param shot: unreal.MoviePipelineExecutorShot to resolve the names for
+    :param str extension: File extension, without the dot
+    :param str directory: Output directory, with its {tokens}
+    :param str file_name_format: File name format, with its {tokens}
+    :param initialization_time: unreal.DateTime of the render, or now
+    :return: list[str] of paths with forward slashes
+    """
+    output_settings = job.get_configuration().find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
+
+    resolve_params = unreal.MoviePipelineFilenameResolveParams()
+    resolve_params.camera_name_override = shot.inner_name
+    resolve_params.shot_name_override = shot.outer_name
+    resolve_params.zero_pad_frame_number_count = output_settings.zero_pad_frame_numbers
+    # A video is one file per shot, without frame numbers
+    frame_number = "" if extension in VIDEO_EXTENSIONS else "#" * int(output_settings.zero_pad_frame_numbers)
+    resolve_params.file_name_format_overrides["frame_number"] = frame_number
+    resolve_params.file_name_format_overrides["ext"] = extension
+    resolve_params.job = job
+    resolve_params.initialization_time = initialization_time or unreal.MathLibrary.utc_now()
+    resolve_params.shot_override = shot
+
+    path, _ = unreal.MoviePipelineLibrary.resolve_filename_format_arguments(
+        unreal.Paths.combine([directory, file_name_format]), resolve_params
+    )
+    paths = [path] if isinstance(path, str) else list(path)
+    return [os.path.normpath(p).replace("\\", "/") for p in paths]
+
+
+def resolve_output_paths(job):
+    """
+    Resolves where a job will write, before it renders, with its output
+    overrides. Graph and Basic jobs only give their directory.
+
+    Version and time tokens can resolve differently on the worker, which
+    reports the paths it really wrote while it renders.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :return: list of (directory, file name) tuples, the file name empty for
+        a directory only
+    """
+    directory = get_output_directory(job)
+    graph = get_graph_config(job)
+    if graph:
+        resolved = resolve_graph_output_directory(job, graph, directory)
+        return [(os.path.normpath(resolved).replace("\\", "/"), "")] if resolved else []
+
+    configuration = job.get_configuration()
+    output_setting = configuration.find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
+    file_name_format = getattr(job, "filename_format_override", "") or output_setting.file_name_format
+    extensions = []
+    for setting in configuration.get_all_settings():
+        if not setting.is_enabled():
+            continue
+        name = setting.get_class().get_name()
+        if name == "MoviePipelineCommandLineEncoder":
+            encoder = unreal.get_default_object(unreal.MoviePipelineCommandLineEncoderSettings)
+            extensions.append(encoder.output_file_extension)
+        elif name in OUTPUT_EXTENSIONS:
+            extensions.append(OUTPUT_EXTENSIONS[name])
+
+    paths = []
+    for shot in job.shot_info:
+        if not shot.enabled:
+            continue
+        for extension in extensions:
+            for path in resolve_output_file(job, shot, extension, directory, file_name_format):
+                if os.path.split(path) not in paths:
+                    paths.append(os.path.split(path))
+    return paths
 
 
 # Global Output Settings nodes added by update_graph_output, by graph path

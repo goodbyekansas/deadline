@@ -717,6 +717,16 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
                 current_index += 1
 
+        # The Monitor's View Output and Explore Output work from the start.
+        # Workers update them with the files they really write.
+        try:
+            for index, (directory, file_name) in enumerate(utils.resolve_output_paths(new_job)):
+                job_info[f"OutputDirectory{index}"] = directory
+                if file_name:
+                    job_info[f"OutputFilename{index}"] = file_name
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
+
         # Build the command line arguments the remote machine will use.
         # The Deadline plugin will provide the executable since it is local to
         # the machine. It will also write out queue manifest to the correct
