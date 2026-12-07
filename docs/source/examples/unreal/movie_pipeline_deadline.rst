@@ -120,10 +120,14 @@ The output overrides work for all three kinds of jobs: a classic preset, a Movie
 Render Graph and the Basic configuration that new jobs get in Unreal Engine 5.8.
 For a graph, the worker puts the output folder on a Global Output Settings node
 in front of the graph's output and the file name format on every file output
-node, in memory only, so the graph asset itself is not changed. Graph and Basic
-jobs show their output folder in the Monitor, and jobs with a classic preset
-their files. For Basic jobs this needs plugin binaries built from this version
-of the plugin.
+node, in memory only, so the graph asset itself is not changed.
+
+The Monitor's **View Output** and **Explore Output** work as soon as a job is
+submitted. Jobs with a classic preset show their files, such as
+``shot.####.exr`` and ``shot.mov``, and graph and Basic jobs their output
+folder. Workers update them with the files they write, since the
+``{version}`` and time tokens can resolve differently by then. For Basic jobs
+this needs plugin binaries built from this version of the plugin.
 
 Jobs that are unchecked in the queue are not submitted.
 
@@ -156,7 +160,9 @@ out plugins in a user's home folder, such as ``C:\Users\<name>`` or
 arguments that were left out. Arguments in the preset's own
 **CommandLineArguments** are always kept. ``-execcmds``, ``-run``, ``-script``
 and ``-nullrhi`` are always left out, since they would run your editor's
-scripts or submit the job again on the worker.
+scripts or submit the job again on the worker. So is ``-UserDir``, since
+workers write to a folder of their own, see the Deadline plugin's **Local
+folder for Saved and Intermediate**.
 
 Rendering a level without opening it
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -335,6 +341,24 @@ folder of its copy of the project.
    * - ``Could not sync the Perforce workspace``
      - The worker's Perforce user can't sync or unshelve. See the Perforce
        section of the Deadline plugin's user guide.
+   * - ``Could not save ... Unreal's Saved folder must be writable``
+     - The editor that submitted runs the project from a folder it can't write
+       to, for example a worker running Submit Movie Render Queue Asset from a
+       read-only share. Give it a writable folder with ``-UserDir=<folder>``,
+       which workers get from the plugin setting **Local folder for Saved and
+       Intermediate**.
+   * - ``Failed to create Intermediate directory`` with another machine's
+       folder
+     - The job has the ``-UserDir`` of the machine that submitted it, for
+       example a worker that submitted the jobs of a queue with remote
+       rendering using an older version of the plugin. Run the
+       **RemoveUnrealUserDir** job script on the jobs and requeue their failed
+       tasks.
+   * - ``The job has nothing to render``
+     - The job has no Movie Render Queue job in it, for example because it was
+       submitted with **Deadline > Submit Deadline Job** or by an older version
+       of the plugin. Submit it with Render (Remote) or Submit Movie Render Queue
+       Asset.
    * - ``... is not a Deadline job, it is submitted with ...``
      - The job is a plain Movie Render Queue job. It still renders, with the
        project's default preset or the submitter's batch name and remote preset,

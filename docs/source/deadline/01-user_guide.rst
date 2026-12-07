@@ -19,6 +19,10 @@ The Deadline side of the plugin is the ``deadline`` folder of this repository. I
    **Unreal Engine** submitter to the Monitor's **Submit** menu.
 #. Optionally, copy ``deadline/scripts/Jobs/GetUnrealMoviePipelineManifest.py`` to ``<repository>/custom/scripts/Jobs/``. It adds
    a job script that saves the Movie Render Queue manifest of a job, to render it locally when looking into a problem.
+#. Optionally, copy ``deadline/scripts/Jobs/RemoveUnrealUserDir.py`` to ``<repository>/custom/scripts/Jobs/``. It adds a job
+   script that removes ``-UserDir`` from the selected jobs and the other jobs of their batches, so every worker uses its own
+   folder from **Local folder for Saved and Intermediate**. Use it on jobs that carry another machine's folder, then requeue
+   their failed tasks.
 #. Set the plugin's settings in the Monitor: switch on **Tools > Super User Mode**, open **Tools > Configure Plugins** and select
    **UnrealEngine5**. The settings are listed below. Without Perforce, the defaults work.
 
@@ -44,6 +48,10 @@ Plugin settings
      - on
      - Starts Unreal with ``-RenderOffscreen``, so it renders without opening a window. Workers without a display, or
        running as a service, need it. Turn it off to watch Unreal's window while it renders.
+   * - Local folder for Saved and Intermediate
+     - ``~/DeadlineUnreal/{worker}/{project}``
+     - Where Unreal writes the project's *Saved* and *Intermediate* folders and its virtual texture cache (``-UserDir``),
+       instead of into the project. Empty writes into the project.
    * - p4 executable
      - ``p4``
      - The ``p4`` command line client on the workers.
@@ -62,12 +70,10 @@ Plugin settings
    * - Shared copy workspace
      - *empty*
      - Workspace that keeps the shared copy synced.
-   * - Local folder for Saved and Intermediate
-     - ``~/DeadlineUnreal/{worker}``
-     - Where Unreal writes when it renders from the shared copy.
 
 The Perforce settings only matter for jobs that name a Perforce changelist, see `Perforce`_. ``{worker}`` is the worker's name,
-``{source}`` the job's stream or depot path and ``{workspace}`` the workspace name. On workers that render concurrent tasks,
+``{project}`` the name of the job's ``.uproject``, ``{source}`` the job's stream or depot path and ``{workspace}`` the
+workspace name. On workers that render concurrent tasks,
 ``{worker}`` gets the task thread's number added for every thread after the first, for example ``render01_1``, so each task
 has its own workspace and folder. ``~`` is the home folder of the user the Deadline worker runs as. For a worker running as a
 Windows service, that is the system profile under ``C:\Windows\System32\config\systemprofile``, so set the folders to a drive
@@ -227,9 +233,7 @@ Workers get the project in one of two ways, chosen in the `plugin settings`_ in 
     ``/mnt/projects/{source}``, and **Shared copy workspace** to the name of the workspace that syncs it. Workers render from the
     shared copy as it is, so they fail jobs that were submitted from another changelist than the one that workspace has, and jobs
     with shelved files. The changelist is the newest one of all files the workspace has synced, including files a stream imports
-    from other depot paths. **Force Full Sync** has no effect here, since workers don't sync the shared copy. Unreal writes
-    *Saved*, *Intermediate* and its virtual texture cache to **Local folder for Saved and
-    Intermediate** (default ``~/DeadlineUnreal/{worker}``), because many workers render from the shared copy at the same time.
+    from other depot paths. **Force Full Sync** has no effect here, since workers don't sync the shared copy.
 
 Workers run ``p4`` (set with **p4 executable**) as the operating system user of the Deadline worker, as the Perforce user in
 **Perforce user**, or ``P4USER`` when that is empty. That user needs a valid login ticket on every worker, for example from

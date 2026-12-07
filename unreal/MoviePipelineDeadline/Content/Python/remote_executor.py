@@ -5,6 +5,7 @@ import fnmatch
 import os
 import re
 import json
+import time
 import traceback
 from collections import OrderedDict
 
@@ -26,14 +27,18 @@ def remove_local_arguments(arguments):
     not run on the farm. Start commands for renders go through the MRQ
     settings instead. An editor that submits from a command prompt, with
     -run=pythonscript -script=..., would submit the job again on the worker,
-    and its -nullrhi would leave the worker without a renderer.
+    and its -nullrhi would leave the worker without a renderer. A -UserDir,
+    with the virtual texture cache that goes with it, is a folder of the
+    submitting machine, and workers choose their own.
 
     :param str arguments: Command line arguments
-    :return: The arguments without -execcmds, -run, -script and -nullrhi
+    :return: The arguments without -execcmds, -run, -script, -nullrhi,
+        -UserDir and the virtual texture cache path
     """
     value = r"""=("[^"]*"|'[^']*'|\S+)"""
+    texture_cache = r"""("-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=[^"]*"|-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=\S+)"""
     return re.sub(
-        rf"-(execcmds|run|script){value}|-nullrhi\b", "", arguments, flags=re.IGNORECASE
+        rf"-(execcmds|run|script|userdir){value}|-nullrhi\b|{texture_cache}", "", arguments, flags=re.IGNORECASE
     )
 
 
@@ -536,6 +541,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         new_queue = unreal.MoviePipelineQueue()
         new_job = new_queue.duplicate_job(job)
 
+        saved_at = time.time()
         duplicated_queue, manifest_path = unreal.MoviePipelineEditorLibrary.save_queue_to_manifest_file(
             new_queue
         )
@@ -546,6 +552,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         serialized_pipeline = unreal.MoviePipelineEditorLibrary.convert_manifest_file_to_string(
             manifest_path
         )
+        # Unreal doesn't say when it couldn't write the file. It then reads
+        # nothing, or the file of an earlier submission, and workers would
+        # render nothing or another job.
+        full_manifest_path = unreal.Paths.convert_relative_path_to_full(manifest_path)
+        if (
+            not serialized_pipeline
+            or not os.path.isfile(full_manifest_path)
+            or os.path.getmtime(full_manifest_path) < saved_at - 2
+        ):
+            raise RuntimeError(
+                f"Could not save `{job.job_name}` to `{full_manifest_path}`. Unreal's Saved folder must be writable: "
+                f"when the project is read-only, start Unreal with -UserDir=<a writable folder>."
+            )
 
         # Let the job's settings add to the command line, like Movie Render
         # Queue's own new process executor. The plugin's C++ library also
@@ -697,6 +716,16 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={new_job.filename_format_override}"
 
                 current_index += 1
+
+        # The Monitor's View Output and Explore Output work from the start.
+        # Workers update them with the files they really write.
+        try:
+            for index, (directory, file_name) in enumerate(utils.resolve_output_paths(new_job)):
+                job_info[f"OutputDirectory{index}"] = directory
+                if file_name:
+                    job_info[f"OutputFilename{index}"] = file_name
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
 
         # Build the command line arguments the remote machine will use.
         # The Deadline plugin will provide the executable since it is local to
