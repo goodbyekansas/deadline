@@ -337,6 +337,12 @@ folder of its copy of the project.
    * - ``Could not sync the Perforce workspace``
      - The worker's Perforce user can't sync or unshelve. See the Perforce
        section of the Deadline plugin's user guide.
+   * - ``Could not save ... Unreal's Saved folder must be writable``
+     - The editor that submitted runs the project from a folder it can't write
+       to, for example a worker running Submit Movie Render Queue Asset from a
+       read-only share. Give it a writable folder with ``-UserDir=<folder>``,
+       which workers get from the plugin setting **Local folder for Saved and
+       Intermediate**.
    * - ``... is not a Deadline job, it is submitted with ...``
      - The job is a plain Movie Render Queue job. It still renders, with the
        project's default preset or the submitter's batch name and remote preset,

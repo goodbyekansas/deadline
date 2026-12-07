@@ -5,6 +5,7 @@ import fnmatch
 import os
 import re
 import json
+import time
 import traceback
 from collections import OrderedDict
 
@@ -540,6 +541,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         new_queue = unreal.MoviePipelineQueue()
         new_job = new_queue.duplicate_job(job)
 
+        saved_at = time.time()
         duplicated_queue, manifest_path = unreal.MoviePipelineEditorLibrary.save_queue_to_manifest_file(
             new_queue
         )
@@ -550,6 +552,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         serialized_pipeline = unreal.MoviePipelineEditorLibrary.convert_manifest_file_to_string(
             manifest_path
         )
+        # Unreal doesn't say when it couldn't write the file. It then reads
+        # nothing, or the file of an earlier submission, and workers would
+        # render nothing or another job.
+        full_manifest_path = unreal.Paths.convert_relative_path_to_full(manifest_path)
+        if (
+            not serialized_pipeline
+            or not os.path.isfile(full_manifest_path)
+            or os.path.getmtime(full_manifest_path) < saved_at - 2
+        ):
+            raise RuntimeError(
+                f"Could not save `{job.job_name}` to `{full_manifest_path}`. Unreal's Saved folder must be writable: "
+                f"when the project is read-only, start Unreal with -UserDir=<a writable folder>."
+            )
 
         # Let the job's settings add to the command line, like Movie Render
         # Queue's own new process executor. The plugin's C++ library also
