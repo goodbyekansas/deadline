@@ -112,6 +112,12 @@ submitted with the project's default preset, or with an empty preset when the
 project has none, and get no output overrides. Add the sequence to the queue
 again to get the Deadline settings.
 
+You can tell the two kinds of jobs apart in the details panel: a Deadline job
+has a **Deadline** section with its batch name, preset and overrides. New jobs
+are Deadline jobs when **Default Executor Job** in **Edit > Project Settings >
+Movie Render Pipeline** is *MoviePipelineDeadlineExecutorJob*. While a project
+still has Unreal's default there, the plugin sets it for the editor session.
+
 A preset can leave **Executable** and **ProjectFile** in its plugin info empty,
 and new presets start with them empty.
 Jobs then use the editor and project of the user who submits them, so one
@@ -228,6 +234,25 @@ These checks can't see whether the farm has your files: submit them to Perforce
 or let the submitter shelve them, see `Submitting from Perforce`_, or copy them
 to the shared copy of the project.
 
+Good habits
+~~~~~~~~~~~
+
+Some things the checks can't catch:
+
+- **Use Deadline jobs.** Jobs without a **Deadline** section render with a
+  preset they didn't choose and without output overrides. Add their sequences
+  to the queue again, see `Render (Remote)`_.
+- **Give the project one Default Job Preset**, set in **Edit > Project Settings
+  > Plugins > Movie Pipeline Deadline**, and leave its **Executable** and
+  **ProjectFile** empty unless every job must use the same paths. Jobs then only
+  need a preset of their own when they differ.
+- **Keep your own plugins and scripts off the farm.** Jobs get your editor's
+  command line. When a launcher adds plugins or scripts that only your computer
+  has, list them in the preset's **Editor Arguments To Leave Out**.
+- **Save a queue asset and its sequences to where the farm reads them**, such
+  as Perforce, before Submit Movie Render Queue Asset, since a worker opens
+  them, not your editor.
+
 Submitting from Perforce
 ------------------------
 
@@ -290,6 +315,11 @@ folder of its copy of the project.
    * - ``Could not sync the Perforce workspace``
      - The worker's Perforce user can't sync or unshelve. See the Perforce
        section of the Deadline plugin's user guide.
+   * - ``... is not a Deadline job, it is submitted with ...``
+     - The job is a plain Movie Render Queue job. It still renders, with the
+       project's default preset or the submitter's batch name and remote preset,
+       but without settings of its own. Add its sequence to the queue again and
+       save the queue, see `Render (Remote)`_.
    * - An error from a plugin or script that only you have, often with a path
        to your own user folder
      - Your editor was started with arguments that load it, and jobs inherit
