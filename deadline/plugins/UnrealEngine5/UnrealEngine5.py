@@ -366,7 +366,7 @@ class UnrealEnginePlugin(DeadlinePlugin):
         # open, and on Windows locked
         self._revert_perforce()
 
-    def _on_process_exit(self):
+    def _on_process_exit(self, *args):
         # If the process ends unexpectedly, make sure we shut down the manager
         # gracefully
         if self._commandline_mode:
