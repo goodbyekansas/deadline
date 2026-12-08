@@ -19,6 +19,10 @@ The Deadline side of the plugin is the ``deadline`` folder of this repository. I
    **Unreal Engine** submitter to the Monitor's **Submit** menu.
 #. Optionally, copy ``deadline/scripts/Jobs/GetUnrealMoviePipelineManifest.py`` to ``<repository>/custom/scripts/Jobs/``. It adds
    a job script that saves the Movie Render Queue manifest of a job, to render it locally when looking into a problem.
+#. Optionally, copy ``deadline/scripts/Jobs/RemoveUnrealUserDir.py`` to ``<repository>/custom/scripts/Jobs/``. It adds a job
+   script that removes ``-UserDir`` from the selected jobs and the other jobs of their batches, so every worker uses its own
+   folder from **Local folder for Saved and Intermediate**. Use it on jobs that carry another machine's folder, then requeue
+   their failed tasks.
 #. Set the plugin's settings in the Monitor: switch on **Tools > Super User Mode**, open **Tools > Configure Plugins** and select
    **UnrealEngine5**. The settings are listed below. Without Perforce, the defaults work.
 

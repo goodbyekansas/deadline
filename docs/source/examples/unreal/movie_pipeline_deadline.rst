@@ -347,6 +347,13 @@ folder of its copy of the project.
        read-only share. Give it a writable folder with ``-UserDir=<folder>``,
        which workers get from the plugin setting **Local folder for Saved and
        Intermediate**.
+   * - ``Failed to create Intermediate directory`` with another machine's
+       folder
+     - The job has the ``-UserDir`` of the machine that submitted it, for
+       example a worker that submitted the jobs of a queue with remote
+       rendering using an older version of the plugin. Run the
+       **RemoveUnrealUserDir** job script on the jobs and requeue their failed
+       tasks.
    * - ``The job has nothing to render``
      - The job has no Movie Render Queue job in it, for example because it was
        submitted with **Deadline > Submit Deadline Job** or by an older version
