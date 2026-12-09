@@ -111,7 +111,10 @@ Render (Remote)
 #. Click **Render (Remote)**.
 
 Each job in the queue becomes one Deadline job named after the MRQ job, with one
-task per shot. With a **Chunk Size** above 1 in the preset, each task renders that
+task per shot. When the preset sets a job name, the Deadline job is named
+``<preset job name> - <MRQ job name>``, unless the MRQ job's name already starts
+with the preset's. Jobs that share a preset, such as the tile jobs of a
+panorama, can then be told apart in the Monitor. With a **Chunk Size** above 1 in the preset, each task renders that
 many shots instead. A task never renders part of a shot. Workers report each
 task's progress to Deadline, and the job's output folder can be opened from the
 Monitor.
@@ -255,10 +258,27 @@ submit anyway when it finds one of these mistakes:
   so changes you didn't save in the save dialog are not rendered.
 - **The pool or group doesn't exist.** A job with an unknown pool or group never
   starts.
+- **OWL's intermediate folder isn't shared.** See `OWL 360 renders`_.
 
 These checks can't see whether the farm has your files: submit them to Perforce
 or let the submitter shelve them, see `Submitting from Perforce`_, or copy them
 to the shared copy of the project.
+
+OWL 360 renders
+~~~~~~~~~~~~~~~
+
+Off World Live's Livestreaming Toolkit renders a high resolution 360 camera as
+one job per face and tile, which write intermediate files, and a *Final 360
+Stitch* job that joins them. When its job renders on the farm, OWL submits those
+jobs through Render (Remote) as one batch. Each stitch job then waits in
+Deadline for the tile jobs of the same intermediate folder and frame range, so
+it doesn't start before its tiles are rendered. When a stitch job was
+submitted without them, for example by an editor with an older version of the
+plugin, run the **WaitForEarlierJobsInBatch** job script on it.
+
+The tile jobs and the stitch job can run on different workers, so set OWL's
+**Intermediate Output Directory** to a network share. The checks above warn
+when it is in the project, relative or on a drive of your own computer.
 
 Good habits
 ~~~~~~~~~~~
@@ -278,6 +298,12 @@ Some things the checks can't catch:
 - **Save a queue asset and its sequences to where the farm reads them**, such
   as Perforce, before Submit Movie Render Queue Asset, since a worker opens
   them, not your editor.
+- **Set a Task Timeout in the preset** for renders that may hang without an
+  error. Workers fail a task when Unreal crashes or exits, but not when it
+  stops making progress. The preset's **Task Timeout Seconds** fails a task
+  that runs longer, and **Enable Auto Timeout** lets Deadline work out a
+  timeout from the job's finished tasks. Leave room for loading the project,
+  warmup frames and compiling shaders.
 
 Submitting from Perforce
 ------------------------
@@ -326,6 +352,11 @@ folder of its copy of the project.
    * - ``Render failed: ...`` with a *Last Movie Render Queue error*
      - Movie Render Queue stopped the render. The last error usually says why,
        for example a map or asset the worker doesn't have.
+   * - ``Unreal crashed: ...``
+     - Unreal stopped with a fatal error or a failed assertion, which the
+       message names, often with the plugin and source file it came from. The
+       task fails at once, also when Unreal hangs after the crash instead of
+       exiting.
    * - ``The shots [...] are not in the job``
      - The worker's copy of the sequence doesn't have the shots that were
        submitted. The sequence was changed or renamed after submitting, or the

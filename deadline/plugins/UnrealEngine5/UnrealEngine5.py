@@ -521,18 +521,27 @@ def redirect_to_logging_directory(process, deadline_plugin):
 
 class UnrealErrorHandler:
     """
-    Fails the task on Python errors in Unreal's output
+    Fails the task on Python errors and crashes in Unreal's output
 
     Unreal logs a Python traceback one line at a time. The task fails on the
     line with the exception, which says what went wrong, with the traceback
     after it. The last Movie Render Queue error is added, since Movie Render
     Queue often reports why a render stopped only there.
+
+    A crash starts with `appError called`, followed by the error and a
+    callstack. Unreal can hang after a crash instead of exiting, so the task
+    fails when the callstack starts, or `CRASH_WAIT_SECONDS` after the crash
+    when no callstack comes.
     """
+
+    CRASH_WAIT_SECONDS = 30
 
     def __init__(self, deadline_plugin):
         self._deadline_plugin = deadline_plugin
         self._traceback = []
         self.last_render_error = ""
+        self._crash = []
+        self._crash_time = None
 
     def add_handlers(self, process):
         """
@@ -546,6 +555,9 @@ class UnrealErrorHandler:
         process.AddStdoutHandlerCallback(
             "LogMovieRenderPipeline: Error: (.*)"
         ).HandleCallback += lambda: self._handle_render_error(process.GetRegexMatch(1))
+        process.AddStdoutHandlerCallback(
+            "LogWindows: Error: (.*)"
+        ).HandleCallback += lambda: self._handle_crash_line(process.GetRegexMatch(1))
 
     def fail_render(self, message):
         """
@@ -568,6 +580,34 @@ class UnrealErrorHandler:
     def _handle_render_error(self, line):
         self.last_render_error = line
         self._deadline_plugin.LogWarning(line)
+
+    def _handle_crash_line(self, line):
+        line = line.strip()
+        if line.startswith("appError called: "):
+            self._crash = [line[len("appError called: "):]]
+            self._crash_time = time.time()
+        elif self._crash_time is None:
+            return
+        elif line.startswith("[Callstack]"):
+            self.fail_on_crash()
+        elif line and line != "=== Critical error: ===" and line not in self._crash:
+            self._crash.append(line)
+
+    def fail_on_crash(self, waited=False):
+        """
+        Fails the task when Unreal has crashed
+
+        :param bool waited: Only fail when the crash is CRASH_WAIT_SECONDS old,
+            for callers that check while Unreal may still log the error
+        """
+        if self._crash_time is None:
+            return
+        if waited and time.time() - self._crash_time < self.CRASH_WAIT_SECONDS:
+            return
+        message = "Unreal crashed: " + "\n".join(self._crash)
+        self._crash = []
+        self._crash_time = None
+        self.fail_render(message)
 
 
 class UnrealEngineManagedProcess(ManagedProcess):
@@ -694,7 +734,8 @@ class UnrealEngineManagedProcess(ManagedProcess):
                 self._deadline_plugin.FlushMonitoredManagedProcessStdout(
                     self._name
                 )
-                # Fails the task when Unreal exited, for example after a crash
+                # Fails the task when Unreal crashed or exited
+                self._deadline_plugin.error_handler.fail_on_crash(waited=True)
                 self._deadline_plugin.VerifyMonitoredManagedProcess(self._name)
                 time.sleep(2)
             else:
@@ -713,6 +754,10 @@ class UnrealEngineManagedProcess(ManagedProcess):
         ):
             # Keep flushing stdout
             self._deadline_plugin.FlushMonitoredManagedProcessStdout(self._name)
+            # Unreal never completes the task when it crashed or exited
+            self._deadline_plugin.error_handler.fail_on_crash(waited=True)
+            if not self._temp_rpc_client.is_task_complete(self._deadline_plugin.GetCurrentTaskId()):
+                self._deadline_plugin.VerifyMonitoredManagedProcess(self._name)
             time.sleep(0.5)
 
         # Flush one last time
