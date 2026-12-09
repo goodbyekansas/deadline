@@ -272,7 +272,9 @@ one job per face and tile, which write intermediate files, and a *Final 360
 Stitch* job that joins them. When its job renders on the farm, OWL submits those
 jobs through Render (Remote) as one batch. Each stitch job then waits in
 Deadline for the tile jobs of the same intermediate folder and frame range, so
-it doesn't start before its tiles are rendered.
+it doesn't start before its tiles are rendered. When a stitch job was
+submitted without them, for example by an editor with an older version of the
+plugin, run the **WaitForEarlierJobsInBatch** job script on it.
 
 The tile jobs and the stitch job can run on different workers, so set OWL's
 **Intermediate Output Directory** to a network share. The checks above warn
