@@ -24,9 +24,12 @@ The Deadline side of the plugin is the ``deadline`` folder of this repository. I
    folder from **Local folder for Saved and Intermediate**. Use it on jobs that carry another machine's folder, then requeue
    their failed tasks.
 #. Optionally, copy ``deadline/scripts/Jobs/WaitForEarlierJobsInBatch.py`` to ``<repository>/custom/scripts/Jobs/``. It adds
-   a job script that makes the selected jobs wait for every job submitted before them in their batch, for a job that reads
-   what they write, like a stitch job that was submitted without dependencies. Selected jobs that haven't started become
-   pending, so Deadline starts them when the jobs they wait for are complete. Jobs that already started keep their state.
+   a job script for jobs that read what the jobs before them in their batch write, like stitch jobs that were submitted
+   without dependencies. Each selected job waits for the jobs submitted before it in its batch, back to the selected job
+   before it, so with several stitch jobs selected each waits for its own tiles. A job run on alone waits for every job
+   before it, which suits a last stitch job that publishes the whole render. Running it again replaces the dependencies it
+   set. Selected jobs that haven't started become pending, so Deadline starts them when the jobs they wait
+   for are complete. Jobs that already started keep their state.
 #. Set the plugin's settings in the Monitor: switch on **Tools > Super User Mode**, open **Tools > Configure Plugins** and select
    **UnrealEngine5**. The settings are listed below. Without Perforce, the defaults work.
 
