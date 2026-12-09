@@ -255,10 +255,25 @@ submit anyway when it finds one of these mistakes:
   so changes you didn't save in the save dialog are not rendered.
 - **The pool or group doesn't exist.** A job with an unknown pool or group never
   starts.
+- **OWL's intermediate folder isn't shared.** See `OWL 360 renders`_.
 
 These checks can't see whether the farm has your files: submit them to Perforce
 or let the submitter shelve them, see `Submitting from Perforce`_, or copy them
 to the shared copy of the project.
+
+OWL 360 renders
+~~~~~~~~~~~~~~~
+
+Off World Live's Livestreaming Toolkit renders a high resolution 360 camera as
+one job per face and tile, which write intermediate files, and a *Final 360
+Stitch* job that joins them. When its job renders on the farm, OWL submits those
+jobs through Render (Remote) as one batch. Each stitch job then waits in
+Deadline for the tile jobs of the same intermediate folder and frame range, so
+it doesn't start before its tiles are rendered.
+
+The tile jobs and the stitch job can run on different workers, so set OWL's
+**Intermediate Output Directory** to a network share. The checks above warn
+when it is in the project, relative or on a drive of your own computer.
 
 Good habits
 ~~~~~~~~~~~

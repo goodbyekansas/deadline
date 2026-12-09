@@ -122,6 +122,7 @@ it returns are added to the job's **JobDependencies**.
 ``remote_executor.job_check_hooks`` takes functions that get a queue job and
 return a list of problems with it, as text. They are shown with the checks
 before submitting, see :doc:`/source/examples/unreal/movie_pipeline_deadline`.
+The OWL support in *owl_jobs.py* uses both.
 
 Create a Custom Toolbar Menu Action
 +++++++++++++++++++++++++++++++++++
