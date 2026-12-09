@@ -293,6 +293,12 @@ Some things the checks can't catch:
 - **Save a queue asset and its sequences to where the farm reads them**, such
   as Perforce, before Submit Movie Render Queue Asset, since a worker opens
   them, not your editor.
+- **Set a Task Timeout in the preset** for renders that may hang without an
+  error. Workers fail a task when Unreal crashes or exits, but not when it
+  stops making progress. The preset's **Task Timeout Seconds** fails a task
+  that runs longer, and **Enable Auto Timeout** lets Deadline work out a
+  timeout from the job's finished tasks. Leave room for loading the project,
+  warmup frames and compiling shaders.
 
 Submitting from Perforce
 ------------------------
@@ -341,6 +347,11 @@ folder of its copy of the project.
    * - ``Render failed: ...`` with a *Last Movie Render Queue error*
      - Movie Render Queue stopped the render. The last error usually says why,
        for example a map or asset the worker doesn't have.
+   * - ``Unreal crashed: ...``
+     - Unreal stopped with a fatal error or a failed assertion, which the
+       message names, often with the plugin and source file it came from. The
+       task fails at once, also when Unreal hangs after the crash instead of
+       exiting.
    * - ``The shots [...] are not in the job``
      - The worker's copy of the sequence doesn't have the shots that were
        submitted. The sequence was changed or renamed after submitting, or the
