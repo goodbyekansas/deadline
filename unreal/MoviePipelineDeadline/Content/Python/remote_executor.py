@@ -95,6 +95,18 @@ def output_directory_problem(directory):
     return ""
 
 
+# Other plugins append functions to these lists, from their init_unreal.py, to
+# take part in submissions without changes to this plugin.
+#
+# job_dependency_hooks: f(job, submitted) -> list of Deadline job ids that the
+# queue job `job` waits for. `submitted` holds a (queue job, Deadline job id)
+# tuple for each job submitted before it from the same queue.
+job_dependency_hooks = []
+# job_check_hooks: f(job) -> list of problems with the queue job, shown to the
+# artist before submitting like the checks below.
+job_check_hooks = []
+
+
 @unreal.uclass()
 class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
     """
@@ -257,6 +269,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             return
 
         skipped = []
+        submitted = []
         for job in self.pipeline_queue.get_jobs():
             # Unchecked jobs are left out, like Movie Render Queue's own executor does
             if not job.is_enabled():
@@ -270,9 +283,14 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 # job info and plugin info
                 deadline_job = DeadlineJob(project_job_info, project_plugin_info)
 
+                dependencies = [
+                    job_id for hook in job_dependency_hooks for job_id in hook(job, list(submitted))
+                ]
+
                 deadline_job_id = self.submit_job(
                     job, deadline_job, command_args, deadline_service,
                     perforce=perforce, shelved_changelist=shelved_changelist,
+                    dependencies=dependencies,
                 )
 
             except Exception as err:
@@ -305,6 +323,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
             unreal.log(f"Deadline JobId: {deadline_job_id}")
             self.job_ids.append(deadline_job_id)
+            submitted.append((job, deadline_job_id))
 
             # Store the Deadline JobId in our job (the one that exists in
             # the queue, not the duplicate) so we can match up Movie
@@ -369,6 +388,9 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             + unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages()
         }
         pools = groups = None
+        # A hook's problem is often the same for many jobs, like all the jobs
+        # of one render, so each is listed once with the jobs it is about
+        hook_problems = OrderedDict()
         for job in pipeline_queue.get_jobs():
             if not job.is_enabled():
                 continue
@@ -385,6 +407,10 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             if problem:
                 problems.append(f"`{name}`: the output folder `{directory}` {problem}")
 
+            for hook in job_check_hooks:
+                for problem in hook(job):
+                    hook_problems.setdefault(problem, []).append(name)
+
             if not hasattr(job, "get_deadline_job_preset_struct_with_overrides"):
                 continue
             preset = job.get_deadline_job_preset_struct_with_overrides()
@@ -400,6 +426,9 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 problems.append(f"`{name}`: the pool `{preset.pool}` doesn't exist. Pools: {', '.join(pools)}.")
             if groups and preset.group and preset.group not in groups:
                 problems.append(f"`{name}`: the group `{preset.group}` doesn't exist. Groups: {', '.join(groups)}.")
+        for problem, names in hook_problems.items():
+            others = f" and {len(names) - 1} other jobs" if len(names) > 1 else ""
+            problems.append(f"`{names[0]}`{others}: {problem}")
         return problems
 
     def _get_perforce_state(self):
@@ -469,7 +498,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         return perforce, shelved_changelist
 
     def submit_job(self, job, deadline_job, command_args, deadline_service,
-                   perforce=None, shelved_changelist=""):
+                   perforce=None, shelved_changelist="", dependencies=()):
         """
         Submit a new Job to Deadline
         :param job: Queued job to submit
@@ -478,6 +507,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         :param deadline_service: An instance of the deadline service object
         :param perforce: The editor's Perforce workspace, or None
         :param str shelved_changelist: Shelved changelist for the workers
+        :param list[str] dependencies: Deadline jobs this job waits for, on top
+            of the preset's
         :returns: Deadline Job ID
         :rtype: str
         """
@@ -535,6 +566,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         if job.author:
             job_info["UserName"] = job.author
+
+        if dependencies:
+            job_info["JobDependencies"] = ",".join(
+                filter(None, [job_info.get("JobDependencies", ""), *dependencies])
+            )
 
         # Create a new queue with only this job in it and save it to disk,
         # then load it, so we can send it with the REST API
