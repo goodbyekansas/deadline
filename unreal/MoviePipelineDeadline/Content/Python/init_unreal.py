@@ -10,6 +10,7 @@ import unreal
 import remote_executor
 import mrq_cli
 import owl_jobs  # noqa: F401
+import goodbyekansas  # noqa: F401
 
 plugin_name = "MoviePipelineDeadline"
 
