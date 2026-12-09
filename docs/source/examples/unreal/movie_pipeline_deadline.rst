@@ -111,7 +111,10 @@ Render (Remote)
 #. Click **Render (Remote)**.
 
 Each job in the queue becomes one Deadline job named after the MRQ job, with one
-task per shot. With a **Chunk Size** above 1 in the preset, each task renders that
+task per shot. When the preset sets a job name, the Deadline job is named
+``<preset job name> - <MRQ job name>``, unless the MRQ job's name already starts
+with the preset's. Jobs that share a preset, such as the tile jobs of a
+panorama, can then be told apart in the Monitor. With a **Chunk Size** above 1 in the preset, each task renders that
 many shots instead. A task never renders part of a shot. Workers report each
 task's progress to Deadline, and the job's output folder can be opened from the
 Monitor.

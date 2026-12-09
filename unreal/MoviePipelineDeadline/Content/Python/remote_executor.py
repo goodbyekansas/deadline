@@ -561,8 +561,13 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         if hasattr(job, "comment") and not job_info.get("Comment"):
             job_info["Comment"] = job.comment
 
-        if not job_info.get("Name") or job_info["Name"] == "Untitled":
+        # A queue job keeps its own name after the preset's job name, so jobs
+        # that share a preset, such as the tiles of a panorama, can be told apart
+        preset_name = job_info.get("Name", "")
+        if not preset_name or preset_name == "Untitled" or job.job_name.startswith(preset_name):
             job_info["Name"] = job.job_name
+        elif job.job_name:
+            job_info["Name"] = f"{preset_name} - {job.job_name}"
 
         if job.author:
             job_info["UserName"] = job.author
