@@ -357,10 +357,10 @@ class UnrealEnginePlugin(DeadlinePlugin):
             if self._deadline_rpc_manager:
                 self._deadline_rpc_manager.shutdown()
 
-            # Mark the job as ended. This also helps us to know when a job has
-            # been re-queued, so we can get a new instance of the RPC manager,
-            # as Deadline calls End Job when an error occurs
-            self._job_ended = True
+        # Mark the job as ended. This also helps us to know when a job has
+        # been re-queued, so we can get a new instance of the RPC manager and
+        # sync the files again, as Deadline calls End Job when an error occurs
+        self._job_ended = True
 
         # After Unreal has exited, which may still have the unshelved files
         # open, and on Windows locked
