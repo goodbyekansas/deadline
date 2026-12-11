@@ -747,6 +747,15 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # The worker applies Deadline's path mapping to the output directory
         # override, so the job's own output directory is sent as one too
         output_directory = utils.get_output_directory(new_job)
+        try:
+            pinned_directory = utils.pin_output_version(new_job, output_directory)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the version of `{job.job_name}`, each task picks its own: {err}")
+            pinned_directory = output_directory
+        pinned = pinned_directory != output_directory
+        if pinned:
+            unreal.log(f"`{job.job_name}` renders to `{pinned_directory}`")
+            output_directory = pinned_directory
         if output_directory:
             job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={output_directory}"
             current_index += 1
@@ -761,12 +770,21 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # The Monitor's View Output and Explore Output work from the start.
         # Workers update them with the files they really write.
         try:
-            for index, (directory, file_name) in enumerate(utils.resolve_output_paths(new_job)):
-                job_info[f"OutputDirectory{index}"] = directory
-                if file_name:
-                    job_info[f"OutputFilename{index}"] = file_name
+            output_paths = utils.resolve_output_paths(new_job, output_directory)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
+            output_paths = []
+        for index, (directory, file_name) in enumerate(output_paths):
+            job_info[f"OutputDirectory{index}"] = directory
+            if file_name:
+                job_info[f"OutputFilename{index}"] = file_name
+            # The folder of a resolved version is made now, so the next
+            # submission of the same output gets the version after it
+            if pinned:
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                except OSError as err:
+                    unreal.log_warning(f"Could not create `{directory}`: {err}")
 
         # Build the command line arguments the remote machine will use.
         # The Deadline plugin will provide the executable since it is local to

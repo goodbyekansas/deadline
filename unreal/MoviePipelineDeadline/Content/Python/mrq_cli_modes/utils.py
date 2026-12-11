@@ -1,6 +1,7 @@
 # Copyright Epic Games, Inc. All Rights Reserved
 
 import os
+import re
 
 import unreal
 
@@ -348,6 +349,7 @@ OUTPUT_EXTENSIONS = {
     "MoviePipelineMP4EncoderOutput": "mp4",
 }
 VIDEO_EXTENSIONS = ("mov", "mxf", "mp4")
+VERSION_TOKEN = re.compile(r"\{version\}", re.IGNORECASE)
 
 
 def get_graph_config(job):
@@ -364,6 +366,33 @@ def get_graph_config(job):
     return job.get_graph_preset() if job.is_using_graph_configuration() else None
 
 
+def graph_resolve_params(job, graph):
+    """
+    Returns the parameters Unreal resolves the file names of a Movie Render
+    Graph job with
+
+    :param job: Movie pipeline executor job using a graph
+    :param graph: The graph the job renders with
+    :return: unreal.MovieGraphFilenameResolveParams, or None when the graph
+        can't be evaluated
+    """
+    context = unreal.MovieGraphTraversalContext()
+    context.job = job
+    evaluated_graph, error = graph.create_flattened_graph(context)
+    if not evaluated_graph:
+        unreal.log_warning(f"Could not evaluate the render graph: {error}")
+        return None
+
+    params = unreal.MovieGraphFilenameResolveParams()
+    params.job = job
+    params.evaluated_config = evaluated_graph
+    params.initialization_time = unreal.MathLibrary.utc_now()
+    identifier = params.render_data_identifier
+    identifier.root_branch_name = "Globals"
+    params.render_data_identifier = identifier
+    return params
+
+
 def resolve_graph_output_directory(job, graph, directory=None):
     """
     Resolves the output directory of a Movie Render Graph job
@@ -377,32 +406,85 @@ def resolve_graph_output_directory(job, graph, directory=None):
     :param str directory: Directory to resolve instead of the graph's own
     :return: Output directory or an empty string
     """
-    context = unreal.MovieGraphTraversalContext()
-    context.job = job
-    evaluated_graph, error = graph.create_flattened_graph(context)
-    if not evaluated_graph:
-        unreal.log_warning(f"Could not evaluate the render graph: {error}")
+    params = graph_resolve_params(job, graph)
+    if not params:
         return ""
 
     if not directory:
-        output_settings = evaluated_graph.get_setting_for_branch(
+        output_settings = params.evaluated_config.get_setting_for_branch(
             unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
         )
         if not output_settings:
             return ""
         directory = output_settings.output_directory.path
 
-    params = unreal.MovieGraphFilenameResolveParams()
-    params.job = job
-    params.evaluated_config = evaluated_graph
-    params.initialization_time = unreal.MathLibrary.utc_now()
-    identifier = params.render_data_identifier
-    identifier.root_branch_name = "Globals"
-    params.render_data_identifier = identifier
     params.version = unreal.MovieGraphLibrary.resolve_version_number(params, False)
 
     directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(directory, params)
     return directory
+
+
+def resolve_next_version(job, directory):
+    """
+    Resolves the version a job renders as next, the way Unreal does when a
+    render starts: one higher than the highest vNNN next to the folder of the
+    {version} token, or the job's own version when auto versioning is off
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :param str directory: Output directory with a {version} token
+    :return: int, -1 when it can't be resolved
+    """
+    version = -1
+    graph = get_graph_config(job)
+    if graph:
+        params = graph_resolve_params(job, graph)
+        if not params:
+            return version
+        params.file_name_override = directory
+        # Unreal takes the highest version of all branches
+        for branch in params.evaluated_config.get_branch_names():
+            identifier = params.render_data_identifier
+            identifier.root_branch_name = branch
+            params.render_data_identifier = identifier
+            version = max(version, unreal.MovieGraphLibrary.resolve_version_number(params, True))
+        return version
+
+    for shot in job.shot_info:
+        if not shot.enabled:
+            continue
+        params = unreal.MoviePipelineFilenameResolveParams()
+        params.job = job
+        params.shot_override = shot
+        params.camera_name_override = shot.inner_name
+        params.shot_name_override = shot.outer_name
+        params.initialization_time = unreal.MathLibrary.utc_now()
+        params.file_name_override = directory
+        version = max(version, unreal.MoviePipelineLibrary.resolve_version_number(params, True))
+    return version
+
+
+def pin_output_version(job, directory):
+    """
+    Puts the version a job renders as into its output directory
+
+    Unreal resolves {version} when a render starts, so each task of a job on
+    the farm would pick a version of its own. With the version resolved once
+    when submitting, all tasks write to the same folder, which Deadline then
+    knows from the start.
+
+    :param job: unreal.MoviePipelineExecutorJob
+    :param str directory: Output directory, before Unreal resolves its {tokens}
+    :return: str, the directory with the version, or as it was when it has no
+        {version} token
+    """
+    if not directory or not VERSION_TOKEN.search(directory):
+        return directory
+    version = resolve_next_version(job, directory)
+    if version < 0:
+        unreal.log_warning(f"Could not resolve the version of `{job.job_name}`, each task picks its own.")
+        return directory
+    # The format Unreal gives {version}
+    return VERSION_TOKEN.sub(f"v{version:03d}", directory)
 
 
 def resolve_output_file(job, shot, extension, directory, file_name_format, initialization_time=None):
@@ -439,7 +521,7 @@ def resolve_output_file(job, shot, extension, directory, file_name_format, initi
     return [os.path.normpath(p).replace("\\", "/") for p in paths]
 
 
-def resolve_output_paths(job):
+def resolve_output_paths(job, directory=None):
     """
     Resolves where a job will write, before it renders, with its output
     overrides. Graph and Basic jobs only give their directory.
@@ -448,10 +530,11 @@ def resolve_output_paths(job):
     reports the paths it really wrote while it renders.
 
     :param job: unreal.MoviePipelineExecutorJob
+    :param str directory: Output directory to resolve instead of the job's
     :return: list of (directory, file name) tuples, the file name empty for
         a directory only
     """
-    directory = get_output_directory(job)
+    directory = directory or get_output_directory(job)
     graph = get_graph_config(job)
     if graph:
         resolved = resolve_graph_output_directory(job, graph, directory)
