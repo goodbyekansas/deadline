@@ -543,10 +543,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # Plugin binaries older than the Python don't have the property
-        command_args = leave_out_arguments(
-            command_args, getattr(preset_struct, "editor_arguments_to_leave_out", [])
-        )
+        command_args = leave_out_arguments(command_args, preset_struct.editor_arguments_to_leave_out)
 
         fill_empty_paths(plugin_info)
 
@@ -608,38 +605,13 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             )
 
         # Let the job's settings add to the command line, like Movie Render
-        # Queue's own new process executor. The plugin's C++ library also
-        # covers graph and Basic jobs, whose Globals nodes add the arguments.
-        # Without it (plugin binaries older than the Python), only classic
-        # settings add them.
-        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
-        if library:
-            (
-                out_url_params,
-                out_command_line_args,
-                out_device_profile_cvars,
-                out_exec_cmds,
-                error,
-            ) = library.get_new_process_arguments(new_job)
-            if error:
-                raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
-        else:
-            out_url_params = []
-            out_command_line_args = []
-            out_device_profile_cvars = []
-            out_exec_cmds = []
-            new_job.get_configuration().initialize_transient_settings()
-            for setting in new_job.get_configuration().get_all_settings():
-                out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
-                    out_url_params,
-                    out_command_line_args,
-                    out_device_profile_cvars,
-                    out_exec_cmds,
-                )
-        out_url_params = list(out_url_params)
-        out_command_line_args = list(out_command_line_args)
-        out_device_profile_cvars = list(out_device_profile_cvars)
-        out_exec_cmds = list(out_exec_cmds)
+        # Queue's own new process executor. Graph and Basic jobs get them from
+        # their Globals nodes.
+        _, out_command_line_args, out_device_profile_cvars, out_exec_cmds, error = (
+            unreal.MoviePipelineDeadlineLibrary.get_new_process_arguments(new_job)
+        )
+        if error:
+            raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
 
         # Look for our Game Override setting to pull the game mode to start
         # with. We start with this game mode even on a blank map to override
@@ -650,13 +622,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         if not (new_job.is_using_graph_configuration() or utils.is_using_basic_configuration(new_job)):
             for setting in new_job.get_configuration().get_all_settings():
                 if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                    # Unreal Engine 5.5 deprecated game_mode_override, which is
-                    # always None since then, in favour of soft_game_mode_override.
-                    game_override_class = (
-                        setting.soft_game_mode_override
-                        if hasattr(setting, "soft_game_mode_override")
-                        else setting.game_mode_override
-                    )
+                    game_override_class = setting.soft_game_mode_override
 
         # Jobs without a game override setting, or with its game mode cleared,
         # boot into the movie pipeline game mode like Unreal's own executor.
@@ -733,22 +699,15 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # by one
         current_index = max(extra_info_key_indexs) + 1 if extra_info_key_indexs else 0
 
-        # Put the serialized Queue into the Job data but hidden from
-        # Deadline UI
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"serialized_pipeline={serialized_pipeline}"
-
-        # Increment the index
-        current_index += 1
-
-        # Put the shot info in the job extra info keys
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"shot_info={json.dumps(shots)}"
-        current_index += 1
+        # The serialized queue and the shots of each task go into the job's
+        # extra info, which the Deadline UI doesn't show
+        extra_info = [f"serialized_pipeline={serialized_pipeline}", f"shot_info={json.dumps(shots)}"]
 
         # The worker applies Deadline's path mapping to the output directory
         # override, so the job's own output directory is sent as one too
         output_directory = utils.get_output_directory(new_job)
         # Graph jobs set their file name format per output node
-        file_name_format = "" if utils.get_graph_config(new_job) else utils.get_file_name_format(new_job)
+        file_name_format = "" if unreal.MoviePipelineDeadlineLibrary.get_graph_config(new_job) else utils.get_file_name_format(new_job)
         try:
             pinned_output = utils.pin_output_version(new_job, output_directory, file_name_format)
         except Exception as err:
@@ -759,14 +718,14 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             unreal.log(f"`{job.job_name}` renders to `{unreal.Paths.combine(list(pinned_output))}`")
         output_directory, pinned_format = pinned_output
         if output_directory:
-            job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={output_directory}"
-            current_index += 1
+            extra_info.append(f"output_directory_override={output_directory}")
 
         # A pinned file name format is sent as an override too
         format_override = pinned_format if pinned_format != file_name_format else getattr(new_job, "filename_format_override", "")
         if format_override:
-            job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={format_override}"
-            current_index += 1
+            extra_info.append(f"filename_format_override={format_override}")
+        for index, value in enumerate(extra_info, current_index):
+            job_info[f"ExtraInfoKeyValue{index}"] = value
 
         # The Monitor's View Output and Explore Output work from the start.
         # Workers update them with the files they really write.

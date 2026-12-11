@@ -18,16 +18,11 @@ SETTINGS = None
 # installed there, like Deadline itself looks for plugins
 plugin_path = RepositoryUtils.GetRepositoryPath("plugins/UnrealEngine5", True)
 
-# Add the plugin directory to the python path
-path = os.path.join(plugin_path, "ue_utils")
-
-if path not in sys.path:
-    print("Adding `{path}` to python path".format(path=path))
-    sys.path.insert(0, path)
-
-# The Perforce helpers live next to the plugin
-if plugin_path not in sys.path:
-    sys.path.insert(0, plugin_path)
+# Add the plugin's utilities and its Perforce helpers to the python path
+for path in (os.path.join(plugin_path, "ue_utils"), plugin_path):
+    if path not in sys.path:
+        print("Adding `{path}` to python path".format(path=path))
+        sys.path.insert(0, path)
 
 # Deferred import to prevent script from breaking every job
 import submit_deadline_job
@@ -448,7 +443,10 @@ def _perforce_plugin_info():
         raise ValueError("Perforce jobs need a server and a stream or depot path.")
 
     if bool(SCRIPT_DIALOG.GetValue("SyncLatestBox")):
-        changelist = perforce_sync.latest_changelist("p4", server, "", stream or depot_path)
+        source = stream or depot_path
+        changelist = perforce_sync.latest_changelist("p4", server, "", f"{source.rstrip('/')}/...")
+        if not changelist:
+            raise RuntimeError(f"`{source}` has no submitted changelists.")
     else:
         changelist = SCRIPT_DIALOG.GetValue("ChangelistBox").strip()
     if not changelist.isdigit():

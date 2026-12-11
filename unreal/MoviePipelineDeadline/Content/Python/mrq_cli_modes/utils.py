@@ -238,16 +238,6 @@ def setup_remote_render_jobs(batch_name, job_preset, render_jobs):
             remote_job_settings[render_job.get_path_name()] = (batch_name, preset)
 
 
-def set_job_state(job, enable=False):
-    """
-    This method sets the state on a current job to enabled or disabled
-
-    :param job: MoviePipeline job to enable/disable
-    :param bool enable: Flag to determine if a job should be or not
-    """
-    job.set_is_enabled(enable)
-
-
 def update_render_output(job, output_dir=None, output_filename=None):
     """
     Updates that output directory and filename on a render job
@@ -325,12 +315,8 @@ def get_output_directory(job):
         return job.get_basic_config().output_directory.path
 
     if job.is_using_graph_configuration():
-        context = unreal.MovieGraphTraversalContext()
-        context.job = job
-        evaluated_graph, _ = job.get_graph_preset().create_flattened_graph(context)
-        output_settings = evaluated_graph and evaluated_graph.get_setting_for_branch(
-            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
-        )
+        params = graph_resolve_params(job, job.get_graph_preset())
+        output_settings = params and graph_output_settings(params.evaluated_config)
         return output_settings.output_directory.path if output_settings else ""
 
     output_setting = job.get_configuration().find_setting_by_class(unreal.MoviePipelineOutputSetting)
@@ -352,18 +338,14 @@ VIDEO_EXTENSIONS = ("mov", "mxf", "mp4")
 VERSION_TOKEN = re.compile(r"\{version\}", re.IGNORECASE)
 
 
-def get_graph_config(job):
+def graph_output_settings(evaluated_graph):
     """
-    Returns the Movie Render Graph a job renders with
+    Returns the Global Output Settings of an evaluated Movie Render Graph
 
-    :param job: unreal.MoviePipelineExecutorJob
-    :return: unreal.MovieGraphConfig, or None for a classic configuration
+    :param evaluated_graph: unreal.MovieGraphEvaluatedConfig
+    :return: unreal.MovieGraphGlobalOutputSettingNode, or None
     """
-    # The plugin's C++ library also covers Basic configurations
-    library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
-    if library:
-        return library.get_graph_config(job)
-    return job.get_graph_preset() if job.is_using_graph_configuration() else None
+    return evaluated_graph.get_setting_for_branch(unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True)
 
 
 def graph_resolve_params(job, graph):
@@ -404,16 +386,14 @@ def resolve_graph_output_directory(job, graph, directory=None):
     :param job: Movie pipeline executor job using a graph
     :param graph: The graph the job renders with
     :param str directory: Directory to resolve instead of the graph's own
-    :return: Output directory or an empty string
+    :return: Output directory with forward slashes, or an empty string
     """
     params = graph_resolve_params(job, graph)
     if not params:
         return ""
 
     if not directory:
-        output_settings = params.evaluated_config.get_setting_for_branch(
-            unreal.MovieGraphGlobalOutputSettingNode, "Globals", True, True
-        )
+        output_settings = graph_output_settings(params.evaluated_config)
         if not output_settings:
             return ""
         directory = output_settings.output_directory.path
@@ -421,7 +401,26 @@ def resolve_graph_output_directory(job, graph, directory=None):
     params.version = unreal.MovieGraphLibrary.resolve_version_number(params, False)
 
     directory, _ = unreal.MovieGraphLibrary.resolve_filename_format_arguments(directory, params)
-    return directory
+    return os.path.normpath(directory).replace("\\", "/")
+
+
+def classic_resolve_params(job, shot, initialization_time=None):
+    """
+    Returns the parameters Unreal resolves the file names of a shot of a
+    classic job with
+
+    :param job: unreal.MoviePipelineExecutorJob with a classic configuration
+    :param shot: unreal.MoviePipelineExecutorShot
+    :param initialization_time: unreal.DateTime of the render, or now
+    :return: unreal.MoviePipelineFilenameResolveParams
+    """
+    params = unreal.MoviePipelineFilenameResolveParams()
+    params.job = job
+    params.shot_override = shot
+    params.camera_name_override = shot.inner_name
+    params.shot_name_override = shot.outer_name
+    params.initialization_time = initialization_time or unreal.MathLibrary.utc_now()
+    return params
 
 
 def resolve_next_version(job, path):
@@ -435,7 +434,7 @@ def resolve_next_version(job, path):
     :return: int, -1 when it can't be resolved
     """
     version = -1
-    graph = get_graph_config(job)
+    graph = unreal.MoviePipelineDeadlineLibrary.get_graph_config(job)
     if graph:
         params = graph_resolve_params(job, graph)
         if not params:
@@ -452,12 +451,7 @@ def resolve_next_version(job, path):
     for shot in job.shot_info:
         if not shot.enabled:
             continue
-        params = unreal.MoviePipelineFilenameResolveParams()
-        params.job = job
-        params.shot_override = shot
-        params.camera_name_override = shot.inner_name
-        params.shot_name_override = shot.outer_name
-        params.initialization_time = unreal.MathLibrary.utc_now()
+        params = classic_resolve_params(job, shot)
         params.file_name_override = path
         version = max(version, unreal.MoviePipelineLibrary.resolve_version_number(params, True))
     return version
@@ -521,17 +515,12 @@ def resolve_output_file(job, shot, extension, directory, file_name_format, initi
     """
     output_settings = job.get_configuration().find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
 
-    resolve_params = unreal.MoviePipelineFilenameResolveParams()
-    resolve_params.camera_name_override = shot.inner_name
-    resolve_params.shot_name_override = shot.outer_name
+    resolve_params = classic_resolve_params(job, shot, initialization_time)
     resolve_params.zero_pad_frame_number_count = output_settings.zero_pad_frame_numbers
     # A video is one file per shot, without frame numbers
     frame_number = "" if extension in VIDEO_EXTENSIONS else "#" * int(output_settings.zero_pad_frame_numbers)
     resolve_params.file_name_format_overrides["frame_number"] = frame_number
     resolve_params.file_name_format_overrides["ext"] = extension
-    resolve_params.job = job
-    resolve_params.initialization_time = initialization_time or unreal.MathLibrary.utc_now()
-    resolve_params.shot_override = shot
 
     path, _ = unreal.MoviePipelineLibrary.resolve_filename_format_arguments(
         unreal.Paths.combine([directory, file_name_format]), resolve_params
@@ -556,10 +545,10 @@ def resolve_output_paths(job, directory=None, file_name_format=None):
         a directory only
     """
     directory = directory or get_output_directory(job)
-    graph = get_graph_config(job)
+    graph = unreal.MoviePipelineDeadlineLibrary.get_graph_config(job)
     if graph:
         resolved = resolve_graph_output_directory(job, graph, directory)
-        return [(os.path.normpath(resolved).replace("\\", "/"), "")] if resolved else []
+        return [(resolved, "")] if resolved else []
 
     configuration = job.get_configuration()
     file_name_format = file_name_format or get_file_name_format(job)
@@ -746,7 +735,7 @@ def update_queue(
             job.author = user or getuser()
 
             # Set the job to enabled and move on to the next job
-            set_job_state(job, enable=True)
+            job.set_is_enabled(True)
 
             continue
 
@@ -769,4 +758,4 @@ def update_queue(
             job.author = user or getuser()
 
         # Set the state of the job by enabling or disabling it.
-        set_job_state(job, enable=enable_job)
+        job.set_is_enabled(enable_job)

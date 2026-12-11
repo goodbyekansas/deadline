@@ -103,25 +103,19 @@ def run_p4(executable, port, user, *args, input_text=None, log=print, warnings=N
     return result.stdout
 
 
-def latest_changelist(executable, port, user, source, log=print):
+def latest_changelist(executable, port, user, files, log=print):
     """
-    Returns the latest submitted changelist of a stream or depot path
+    Returns the latest submitted changelist of some files
 
     :param str executable: The p4 command line client
     :param str port: Perforce server, P4PORT
     :param str user: Perforce user, or empty to use P4USER
-    :param str source: Stream or depot path, such as //Project/main
+    :param str files: Perforce file pattern, such as //Project/main/...
     :param log: Function that logs a message
-    :return: Changelist number
+    :return: Changelist number, or empty when there is none
     """
-    output = run_p4(
-        executable, port, user, "-ztag", "changes", "-m1", "-s", "submitted",
-        f"{source.rstrip('/')}/...", log=log,
-    )
-    for line in output.splitlines():
-        if line.startswith("... change "):
-            return line.split()[2]
-    raise RuntimeError(f"`{source}` has no submitted changelists.")
+    output = run_p4(executable, port, user, "-ztag", "changes", "-m1", "-s", "submitted", files, log=log)
+    return next(iter(parse_tagged(output)), {}).get("change", "")
 
 
 class PerforceWorkspace:
@@ -374,14 +368,7 @@ def use_shared_copy(
 
     # Every file the workspace has, like the editor's //<client>/...#have, so
     # files a stream imports from other depot paths count too
-    output = run_p4(
-        executable, port, user, "-ztag", "changes", "-m1", "-s", "submitted",
-        f"//...@{workspace}", log=log,
-    )
-    have = next(
-        (line.split()[2] for line in output.splitlines() if line.startswith("... change ")),
-        "",
-    )
+    have = latest_changelist(executable, port, user, f"//...@{workspace}", log=log)
     if have != changelist:
         raise RuntimeError(
             f"The shared copy `{root}` is at changelist {have or 'none'}, but the "

@@ -129,8 +129,7 @@ The Monitor's **View Output** and **Explore Output** work as soon as a job is
 submitted. Jobs with a classic preset show their files, such as
 ``shot.####.exr`` and ``shot.mov``, and graph and Basic jobs their output
 folder. Workers update them with the files they write, since time tokens can
-resolve differently by then. For Basic jobs this needs plugin binaries built
-from this version of the plugin.
+resolve differently by then.
 
 A ``{version}`` token in the output directory or file name format is resolved
 when you submit, the same way Unreal does when a render starts: the next version
@@ -147,9 +146,7 @@ Jobs that are unchecked in the queue are not submitted.
 The settings of a job can add to Unreal's command line on the worker, for
 example the scalability and texture streaming of the game overrides. For a
 graph, the nodes on the Globals branch add them, like they do for a local render
-in a new process. This needs plugin binaries built from this version of the
-plugin, see :doc:`/source/unreal/01-setup`. With older binaries, graph jobs render
-without these arguments.
+in a new process.
 
 Plain Movie Render Queue jobs in the queue are submitted with the project's
 default preset, or with an empty preset when the project has none, and get no

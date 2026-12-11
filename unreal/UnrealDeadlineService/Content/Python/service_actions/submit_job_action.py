@@ -82,9 +82,7 @@ def _execute_submission(args):
     deadline_job = DeadlineJob(job_preset=unreal.load_asset(args.job_preset_asset))
 
     # Empty paths in the preset get this editor's own, like Render (Remote) does
-    plugin_info = dict(deadline_job.plugin_info)
-    fill_empty_paths(plugin_info)
-    deadline_job.plugin_info = plugin_info
+    fill_empty_paths(deadline_job.plugin_info)
 
     # If there is no author set, use the current user
     if not deadline_job.job_info.get("UserName", None):

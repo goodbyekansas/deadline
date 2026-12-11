@@ -35,23 +35,6 @@ def get_project_root(deadline_plugin):
     ) or deadline_plugin.GetEnvironmentVariable("ProjectRoot")
 
 
-def add_render_offscreen(arguments, enabled):
-    """
-    Adds -RenderOffscreen to Unreal's arguments, so Unreal renders without
-    opening a window
-
-    Workers often run without a display or as a service without a desktop.
-    Jobs that already render offscreen are left as they are.
-
-    :param str arguments: Unreal command line arguments
-    :param bool enabled: The plugin's Render offscreen setting
-    :return: Arguments to start Unreal with
-    """
-    if enabled and "-renderoffscreen" not in arguments.lower():
-        return f"{arguments} -RenderOffscreen"
-    return arguments
-
-
 def add_user_dir(arguments, user_dir):
     """
     Makes Unreal write Saved, Intermediate and its virtual texture cache to
@@ -68,6 +51,24 @@ def add_user_dir(arguments, user_dir):
         f'{arguments} -UserDir="{user_dir}" '
         f'"-ini:Engine:[VirtualTextureChunkDDCCache]:Path={user_dir}/DerivedDataCache/VT"'
     )
+
+
+def add_worker_arguments(deadline_plugin, arguments, project_file):
+    """
+    Adds the arguments of the plugin's settings to Unreal's arguments:
+    -RenderOffscreen, so Unreal renders without opening a window on workers
+    without a display or running as a service, and the local folder for
+    Saved and Intermediate. Jobs that already have them are left as they are.
+
+    :param deadline_plugin: The plugin instance
+    :param str arguments: Unreal command line arguments
+    :param project_file: Path of the .uproject
+    :return: Arguments to start Unreal with
+    """
+    render_offscreen = StringUtils.ParseBoolean(deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true"))
+    if render_offscreen and "-renderoffscreen" not in arguments.lower():
+        arguments = f"{arguments} -RenderOffscreen"
+    return add_user_dir(arguments, get_user_dir(deadline_plugin, project_file))
 
 
 def get_user_dir(deadline_plugin, project_file):
@@ -388,38 +389,47 @@ class UnrealEnginePlugin(DeadlinePlugin):
         if not changelist:
             return
 
-        if self.GetConfigEntryWithDefault("PerforceSharedRoot", "").strip():
-            self._use_shared_copy(changelist)
-            return
-
+        job = dict(
+            executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
+            port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
+            user=self.GetConfigEntryWithDefault("PerforceUser", ""),
+            worker=self._worker_name(),
+            changelist=changelist,
+            stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
+            depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
+            shelved_changelist=self.GetPluginInfoEntryWithDefault("PerforceShelvedChangelist", "").strip(),
+            log=self.LogInfo,
+        )
+        shared_root = self.GetConfigEntryWithDefault("PerforceSharedRoot", "").strip()
         try:
-            self._perforce_workspace = perforce_sync.sync_workspace(
-                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
-                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
-                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
-                name_template=self.GetConfigEntryWithDefault(
-                    "PerforceWorkspaceName", "deadline_{worker}_{source}"
-                ),
-                root_template=self.GetConfigEntryWithDefault(
-                    "PerforceWorkspaceRoot", "~/DeadlinePerforce/{workspace}"
-                ),
-                worker=self._worker_name(),
-                changelist=changelist,
-                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
-                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
-                shelved_changelist=self.GetPluginInfoEntryWithDefault(
-                    "PerforceShelvedChangelist", ""
-                ).strip(),
-                force=StringUtils.ParseBoolean(
-                    self.GetPluginInfoEntryWithDefault("PerforceForceSync", "false")
-                ),
-                log=self.LogInfo,
-            )
+            if shared_root:
+                # Something else keeps the shared copy synced. Many workers
+                # render from it at the same time, each writing Saved and
+                # Intermediate to its own local folder, see get_user_dir.
+                root = perforce_sync.use_shared_copy(
+                    root_template=shared_root,
+                    workspace_template=self.GetConfigEntryWithDefault("PerforceSharedWorkspace", ""),
+                    **job,
+                )
+            else:
+                self._perforce_workspace = perforce_sync.sync_workspace(
+                    name_template=self.GetConfigEntryWithDefault(
+                        "PerforceWorkspaceName", "deadline_{worker}_{source}"
+                    ),
+                    root_template=self.GetConfigEntryWithDefault(
+                        "PerforceWorkspaceRoot", "~/DeadlinePerforce/{workspace}"
+                    ),
+                    force=StringUtils.ParseBoolean(
+                        self.GetPluginInfoEntryWithDefault("PerforceForceSync", "false")
+                    ),
+                    **job,
+                )
+                root = self._perforce_workspace.root
         except Exception as err:
-            self.FailRender(f"Could not sync the Perforce workspace: {err}")
+            self.FailRender(f"Could not get the Perforce files: {err}")
 
-        self.SetProcessEnvironmentVariable("ProjectRoot", self._perforce_workspace.root)
-        self.LogInfo(f"Synced `{self._perforce_workspace.root}` to changelist {changelist}")
+        self.SetProcessEnvironmentVariable("ProjectRoot", root)
+        self.LogInfo(f"Rendering from `{root}` at changelist {changelist}")
 
     def _worker_name(self):
         """
@@ -433,38 +443,6 @@ class UnrealEnginePlugin(DeadlinePlugin):
         """
         thread = self.GetThreadNumber()
         return self.GetSlaveName() if thread == 0 else f"{self.GetSlaveName()}_{thread}"
-
-    def _use_shared_copy(self, changelist):
-        """
-        Uses a shared copy of the project instead of a workspace of our own
-
-        Something else keeps the shared copy synced. Many workers render from
-        it at the same time, each writing Saved and Intermediate to its own
-        local folder, see get_user_dir.
-
-        :param str changelist: Changelist the job was submitted from
-        """
-        try:
-            root = perforce_sync.use_shared_copy(
-                executable=self.GetConfigEntryWithDefault("PerforceExecutable", "p4"),
-                port=self.GetPluginInfoEntryWithDefault("PerforcePort", ""),
-                user=self.GetConfigEntryWithDefault("PerforceUser", ""),
-                root_template=self.GetConfigEntryWithDefault("PerforceSharedRoot", ""),
-                workspace_template=self.GetConfigEntryWithDefault("PerforceSharedWorkspace", ""),
-                worker=self._worker_name(),
-                changelist=changelist,
-                stream=self.GetPluginInfoEntryWithDefault("PerforceStream", ""),
-                depot_path=self.GetPluginInfoEntryWithDefault("PerforceDepotPath", ""),
-                shelved_changelist=self.GetPluginInfoEntryWithDefault(
-                    "PerforceShelvedChangelist", ""
-                ).strip(),
-                log=self.LogInfo,
-            )
-        except Exception as err:
-            self.FailRender(f"Could not use the shared copy of the project: {err}")
-
-        self.SetProcessEnvironmentVariable("ProjectRoot", root)
-        self.LogInfo(f"Using the shared copy `{root}` at changelist {changelist}")
 
     def _revert_perforce(self):
         """
@@ -862,15 +840,7 @@ class UnrealEngineManagedProcess(ManagedProcess):
             "-allowstdoutlogverbosity",
         ]
 
-        arguments = add_user_dir(
-            add_render_offscreen(
-                " ".join(job_command_args),
-                StringUtils.ParseBoolean(
-                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
-                ),
-            ),
-            get_user_dir(self._deadline_plugin, uproject),
-        )
+        arguments = add_worker_arguments(self._deadline_plugin, " ".join(job_command_args), uproject)
         self._deadline_plugin.LogInfo(f"Startup Arguments: `{arguments}`")
 
         return arguments
@@ -1090,15 +1060,7 @@ class UnrealEngineCmdManagedProcess(ManagedProcess):
             ]
         )
 
-        startup_args = add_user_dir(
-            add_render_offscreen(
-                startup_args,
-                StringUtils.ParseBoolean(
-                    self._deadline_plugin.GetConfigEntryWithDefault("RenderOffscreen", "true")
-                ),
-            ),
-            get_user_dir(self._deadline_plugin, project_file),
-        )
+        startup_args = add_worker_arguments(self._deadline_plugin, startup_args, project_file)
 
         self._deadline_plugin.LogInfo(
             "Render Arguments: {args}".format(args=startup_args)

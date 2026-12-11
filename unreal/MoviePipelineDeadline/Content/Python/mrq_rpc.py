@@ -408,14 +408,14 @@ class MRQRender(BaseRPC):
         job never reach Deadline. Send the output directory of a graph job
         instead, while the job is still valid. Jobs with a Basic
         configuration render with a graph that the plugin's C++ library
-        generates, so plugin binaries without it only report graph jobs.
+        generates.
 
         :param job: Movie pipeline executor job
         """
         if not self._progress_tick_handle:
             self._progress_tick_handle = unreal.register_slate_post_tick_callback(self._report_progress)
 
-        graph = utils.get_graph_config(job)
+        graph = unreal.MoviePipelineDeadlineLibrary.get_graph_config(job)
         if not graph:
             return
 
@@ -427,7 +427,6 @@ class MRQRender(BaseRPC):
             return
 
         if directory:
-            directory = os.path.normpath(directory).replace("\\", "/")
             unreal.log(f"Updating remote output directory: {directory}")
             self.proxy.update_job_output_directories([directory])
 
