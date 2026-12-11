@@ -50,5 +50,7 @@ except Exception as err:
 
 from service_actions import submit_job_action
 
-# Register the menu from the render queue actions
-submit_job_action.register_menu_action()
+# Submits a preset as it is, which only developers need, since Movie Render
+# Queue presets render nothing without the Movie Render Queue window
+if unreal.get_default_object(unreal.DeadlineServiceEditorSettings).show_submit_job_menu:
+    submit_job_action.register_menu_action()

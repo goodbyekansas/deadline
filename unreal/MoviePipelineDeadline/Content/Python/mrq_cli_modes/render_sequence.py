@@ -9,6 +9,7 @@ from getpass import getuser
 
 from .render_queue_jobs import render_jobs
 from .utils import (
+    enable_shots,
     movie_pipeline_queue,
     project_settings,
     get_asset_data
@@ -36,7 +37,7 @@ def setup_sequence_parser(subparser):
     subparser.add_argument(
         "mrq_preset",
         type=str,
-        help="The MRQ preset used to render the current job.",
+        help="The MRQ preset or Movie Render Graph used to render the current job.",
     )
 
     # Function to process arguments
@@ -62,7 +63,7 @@ def render_current_sequence(
 
     :param str sequence_name: Sequence to render
     :param str sequence_map: Map to load sequence
-    :param str mrq_preset: MRQ preset for rendering sequence
+    :param str mrq_preset: MRQ preset or Movie Render Graph for rendering sequence
     :param str user: Render user
     :param list shots: Shots to render
     :param bool is_remote: Flag to determine if the job should be executed remotely
@@ -103,36 +104,25 @@ def render_current_sequence(
     unreal.log(f"Setting the job map to `{map_data_asset.asset_name}`")
     render_job.map = map_data_asset.to_soft_object_path()
 
-    mrq_preset_data_asset = get_asset_data(
-        mrq_preset, "MoviePipelineMasterConfig"
-    )
-    unreal.log(
-        f"Setting the movie pipeline preset to `{mrq_preset_data_asset.asset_name}`"
-    )
-    render_job.set_configuration(mrq_preset_data_asset.get_asset())
-
-    # MRQ added the ability to enable and disable jobs. Check to see is a job
-    # is disabled and enable it. The assumption is we want to render this
-    # particular job.
-    # Note this try/except block is for backwards compatibility
+    # The preset is a classic Movie Render Queue preset or a Movie Render Graph
     try:
-        if not render_job.enabled:
-            render_job.enabled = True
-    except AttributeError:
-        pass
+        mrq_preset_data_asset = get_asset_data(mrq_preset, "MoviePipelinePrimaryConfig")
+    except RuntimeError:
+        mrq_preset_data_asset = get_asset_data(mrq_preset, "MovieGraphConfig")
+        unreal.log(f"Setting the movie render graph to `{mrq_preset_data_asset.asset_name}`")
+        render_job.set_graph_preset(mrq_preset_data_asset.get_asset())
+    else:
+        unreal.log(
+            f"Setting the movie pipeline preset to `{mrq_preset_data_asset.asset_name}`"
+        )
+        render_job.set_configuration(mrq_preset_data_asset.get_asset())
 
-    # If we have a shot list, iterate over the shots in the sequence
-    # and disable anything that's not in the shot list. If no shot list is
-    # provided render all the shots in the sequence
+    # Render the job even when it was unchecked in the queue
+    render_job.set_is_enabled(True)
+
+    # Without a shot list, render all the shots in the sequence
     if shots:
-        for shot in render_job.shot_info:
-            if shot.inner_name in shots or (shot.outer_name in shots):
-                shot.enabled = True
-            else:
-                unreal.log_warning(
-                    f"Disabling shot `{shot.inner_name}` from current render job `{render_job.job_name}`"
-                )
-                shot.enabled = False
+        enable_shots(render_job, shots)
 
     try:
         # Execute the render. This will execute the render based on whether

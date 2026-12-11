@@ -1,9 +1,11 @@
 # Copyright Epic Games, Inc. All Rights Reserved
 
 # Built-In
+import fnmatch
 import os
 import re
 import json
+import time
 import traceback
 from collections import OrderedDict
 
@@ -12,7 +14,97 @@ import unreal
 
 from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
-from deadline_utils import get_deadline_info_from_preset
+from deadline_utils import fill_empty_paths, get_deadline_info_from_preset
+import perforce_job
+from mrq_cli_modes import utils
+
+
+def remove_local_arguments(arguments):
+    """
+    Removes arguments that only make sense for the submitting editor
+
+    Editors are often started with -execcmds for local scripts, which should
+    not run on the farm. Start commands for renders go through the MRQ
+    settings instead. An editor that submits from a command prompt, with
+    -run=pythonscript -script=..., would submit the job again on the worker,
+    and its -nullrhi would leave the worker without a renderer. A -UserDir,
+    with the virtual texture cache that goes with it, is a folder of the
+    submitting machine, and workers choose their own.
+
+    :param str arguments: Command line arguments
+    :return: The arguments without -execcmds, -run, -script, -nullrhi,
+        -UserDir and the virtual texture cache path
+    """
+    value = r"""=("[^"]*"|'[^']*'|\S+)"""
+    texture_cache = r"""("-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=[^"]*"|-ini:Engine:\[VirtualTextureChunkDDCCache\]:Path=\S+)"""
+    return re.sub(
+        rf"-(execcmds|run|script|userdir){value}|-nullrhi\b|{texture_cache}", "", arguments, flags=re.IGNORECASE
+    )
+
+
+def leave_out_arguments(arguments, patterns):
+    """
+    Removes the arguments a Deadline Job Preset leaves out
+
+    Movie Render Queue gives every job the submitting editor's command line,
+    which can point at files only the submitter has, like ``-plugin`` for
+    plugins installed for one user. Presets list those in Editor Arguments To
+    Leave Out.
+
+    :param list[str] arguments: Command line arguments, one per item
+    :param patterns: Wildcard patterns for whole arguments, ignoring case,
+        like ``-plugin=*pipeline-packages*``. A pattern without a value, like
+        ``-plugin``, matches the argument with any value.
+    :return: list[str], the arguments that match none of the patterns
+    """
+    patterns = [pattern.strip().lstrip("-").lower() for pattern in patterns if pattern.strip()]
+    kept = []
+    for argument in arguments:
+        lowered = argument.lstrip("-").lower()
+        if any(
+            fnmatch.fnmatchcase(lowered, pattern + suffix)
+            for pattern in patterns
+            for suffix in ("", "=*", ":*")
+        ):
+            unreal.log(f"Leaving out `{argument}`, which the job's preset leaves out")
+        else:
+            kept.append(argument)
+    return kept
+
+
+def output_directory_problem(directory):
+    """
+    Says why workers can't write renders where everyone finds them
+
+    :param str directory: Output directory, before Unreal resolves its {tokens}
+    :return: str, or empty when the directory looks shared
+    """
+    if not directory:
+        return ""
+    if "{project_dir}" in directory:
+        return "is in the project, so every worker renders into its own copy of the project."
+    if not (os.path.isabs(directory) or re.match(r"^([A-Za-z]:)?[\\/]", directory)):
+        return "is relative, so every worker renders into a folder of its own."
+    drive = re.match(r"^([A-Za-z]:)[\\/]?", directory)
+    if drive and os.name == "nt":
+        import ctypes
+
+        # 2 is a removable and 3 a fixed drive. Mapped network drives are 4.
+        if ctypes.windll.kernel32.GetDriveTypeW(f"{drive.group(1)}\\") in (2, 3):
+            return f"is on this computer's own drive {drive.group(1)}, which workers don't have."
+    return ""
+
+
+# Other plugins append functions to these lists, from their init_unreal.py, to
+# take part in submissions without changes to this plugin.
+#
+# job_dependency_hooks: f(job, submitted) -> list of Deadline job ids that the
+# queue job `job` waits for. `submitted` holds a (queue job, Deadline job id)
+# tuple for each job submitted before it from the same queue.
+job_dependency_hooks = []
+# job_check_hooks: f(job) -> list of problems with the queue job, shown to the
+# artist before submitting like the checks below.
+job_check_hooks = []
 
 
 @unreal.uclass()
@@ -100,6 +192,21 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             self.on_executor_finished_impl()
             return
 
+        problems = self._check_jobs(pipeline_queue)
+        if problems:
+            listed = "\n\n".join(problems)
+            unreal.log_warning(f"Before submitting:\n{listed}")
+            # Unattended submissions go ahead, with the problems in the log
+            answer = unreal.EditorDialog.show_message(
+                "Check before submitting",
+                f"{listed}\n\nSubmit anyway?",
+                unreal.AppMsgType.YES_NO,
+                unreal.AppReturnType.YES,
+            )
+            if answer != unreal.AppReturnType.YES:
+                self.on_executor_finished_impl()
+                return
+
         self.pipeline_queue = pipeline_queue
 
         deadline_settings = unreal.get_default_object(
@@ -118,18 +225,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         )
         inherited_cmds = in_process_executor_settings.inherited_command_line_arguments
 
-        # Sanitize the commandline by removing any execcmds that may
-        # have passed through the commandline.
-        # We remove the execcmds because, in some cases, users may execute a
-        # script that is local to their editor build for some automated
-        # workflow but this is not ideal on the farm. We will expect all
-        # custom startup commands for rendering to go through the `Start
-        # Command` in the MRQ settings.
-        inherited_cmds = re.sub(
-            ".*(?P<cmds>-execcmds=[\s\S]+[\'\"])",
-            "",
-            inherited_cmds
-        )
+        # Leave out what only the submitting editor needs, like its own scripts
+        inherited_cmds = remove_local_arguments(inherited_cmds)
 
         command_args.extend(inherited_cmds.split(" "))
         command_args.extend(
@@ -159,7 +256,25 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         deadline_service = get_global_deadline_service_instance()
 
+        try:
+            perforce, shelved_changelist = self._get_perforce_state()
+        except Exception as err:
+            message = f"Could not shelve the opened files in Perforce: {err}"
+            unreal.log_error(message)
+            unreal.EditorDialog.show_message("Submission Result", message, unreal.AppMsgType.OK)
+            self.on_executor_finished_impl()
+            return
+        if perforce is False:
+            self.on_executor_finished_impl()
+            return
+
+        skipped = []
+        submitted = []
         for job in self.pipeline_queue.get_jobs():
+            # Unchecked jobs are left out, like Movie Render Queue's own executor does
+            if not job.is_enabled():
+                unreal.log(f"Skipping `{job.job_name}`, which is disabled")
+                continue
 
             unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
 
@@ -168,8 +283,14 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 # job info and plugin info
                 deadline_job = DeadlineJob(project_job_info, project_plugin_info)
 
+                dependencies = [
+                    job_id for hook in job_dependency_hooks for job_id in hook(job, list(submitted))
+                ]
+
                 deadline_job_id = self.submit_job(
-                    job, deadline_job, command_args, deadline_service
+                    job, deadline_job, command_args, deadline_service,
+                    perforce=perforce, shelved_changelist=shelved_changelist,
+                    dependencies=dependencies,
                 )
 
             except Exception as err:
@@ -178,37 +299,36 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 )
                 unreal.log_error(traceback.format_exc())
                 self.on_executor_errored_impl(None, True, str(err))
+                # Submitting again would render the jobs that are already on
+                # the farm twice
+                submitted = (
+                    f"\n\nThese jobs were submitted before it and are on the farm: {', '.join(self.job_ids)}."
+                    if self.job_ids else ""
+                )
                 unreal.EditorDialog.show_message(
                     "Submission Result",
-                    f"Failed to submit job `{job.job_name}` to Deadline with error: {str(err)}. "
+                    f"Failed to submit job `{job.job_name}` to Deadline with error: {str(err)}{submitted}\n\n"
                     f"See log for more details.",
                     unreal.AppMsgType.OK,
                 )
+                self._warn_unused_shelf(shelved_changelist)
                 self.on_executor_finished_impl()
                 return
 
             if not deadline_job_id:
-                message = (
-                    f"A problem occurred submitting `{job.job_name}`. "
-                    f"Either the job doesn't have any data to submit, "
-                    f"or an error occurred getting the Deadline JobID. "
-                    f"This job status would not be reflected in the UI. "
-                    f"Check the logs for more details."
-                )
-                unreal.log_warning(message)
-                unreal.EditorDialog.show_message(
-                    "Submission Result", message, unreal.AppMsgType.OK
-                )
-                return
+                # A job without enabled shots. The other jobs are still submitted.
+                unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
+                skipped.append(job.job_name)
+                continue
 
-            else:
-                unreal.log(f"Deadline JobId: {deadline_job_id}")
-                self.job_ids.append(deadline_job_id)
+            unreal.log(f"Deadline JobId: {deadline_job_id}")
+            self.job_ids.append(deadline_job_id)
+            submitted.append((job, deadline_job_id))
 
-                # Store the Deadline JobId in our job (the one that exists in
-                # the queue, not the duplicate) so we can match up Movie
-                # Pipeline jobs with status updates from Deadline.
-                job.user_data = deadline_job_id
+            # Store the Deadline JobId in our job (the one that exists in
+            # the queue, not the duplicate) so we can match up Movie
+            # Pipeline jobs with status updates from Deadline.
+            job.user_data = deadline_job_id
 
         # Now that we've sent a job to Deadline, we're going to request a status
         # update on them so that they transition from "Ready" to "Queued" or
@@ -219,7 +339,10 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             f"Successfully submitted {len(self.job_ids)} jobs to Deadline. JobIds: {', '.join(self.job_ids)}. "
             f"\nPlease use Deadline Monitor to track render job statuses"
         )
+        if skipped:
+            message += f"\nNot submitted, since no shots are enabled: {', '.join(skipped)}"
         unreal.log(message)
+        self._warn_unused_shelf(shelved_changelist)
 
         unreal.EditorDialog.show_message(
             "Submission Result", message, unreal.AppMsgType.OK
@@ -238,21 +361,180 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # type or parameter types.
         return False
 
-    def submit_job(self, job, deadline_job, command_args, deadline_service):
+    def _warn_unused_shelf(self, shelved_changelist):
+        """
+        Says how to delete the shelved changelist when no job uses it
+
+        :param str shelved_changelist: Shelved changelist, or empty
+        """
+        if shelved_changelist and not self.job_ids:
+            unreal.log_warning(
+                f"No job was submitted with the files shelved in changelist {shelved_changelist}. "
+                f"Delete it with `p4 shelve -d -c {shelved_changelist}` and `p4 change -d {shelved_changelist}`."
+            )
+
+    @staticmethod
+    def _check_jobs(pipeline_queue):
+        """
+        Finds mistakes in the jobs that would waste a render on the farm
+
+        :param pipeline_queue: The queue to submit
+        :return: list of str, one for each problem, for the artist to read
+        """
+        problems = []
+        dirty = {
+            package.get_name()
+            for package in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()
+            + unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages()
+        }
+        pools = groups = None
+        # A hook's problem is often the same for many jobs, like all the jobs
+        # of one render, so each is listed once with the jobs it is about
+        hook_problems = OrderedDict()
+        for job in pipeline_queue.get_jobs():
+            if not job.is_enabled():
+                continue
+            name = job.job_name
+
+            # Saving was declined in the save dialog
+            for asset in (job.sequence, job.map):
+                package = str(asset.export_text()).split(".")[0]
+                if package in dirty:
+                    problems.append(f"`{name}`: {package} has unsaved changes, which the farm doesn't render.")
+
+            directory = utils.get_output_directory(job)
+            problem = output_directory_problem(directory)
+            if problem:
+                problems.append(f"`{name}`: the output folder `{directory}` {problem}")
+
+            for hook in job_check_hooks:
+                for problem in hook(job):
+                    hook_problems.setdefault(problem, []).append(name)
+
+            if not hasattr(job, "get_deadline_job_preset_struct_with_overrides"):
+                continue
+            preset = job.get_deadline_job_preset_struct_with_overrides()
+            try:
+                if pools is None:
+                    deadline_service = get_global_deadline_service_instance()
+                    pools, groups = deadline_service.pools, deadline_service.groups
+            except Exception as err:
+                # The submission reports the problem with the repository
+                unreal.log_warning(f"Could not get the pools and groups from Deadline: {err}")
+                pools, groups = [], []
+            if pools and preset.pool and preset.pool not in pools:
+                problems.append(f"`{name}`: the pool `{preset.pool}` doesn't exist. Pools: {', '.join(pools)}.")
+            if groups and preset.group and preset.group not in groups:
+                problems.append(f"`{name}`: the group `{preset.group}` doesn't exist. Groups: {', '.join(groups)}.")
+        for problem, names in hook_problems.items():
+            others = f" and {len(names) - 1} other jobs" if len(names) > 1 else ""
+            problems.append(f"`{names[0]}`{others}: {problem}")
+        return problems
+
+    def _get_perforce_state(self):
+        """
+        Gets the editor's Perforce workspace and asks about opened files
+
+        Workers sync to the changelist the editor has, so files that are open
+        but not submitted are missing on the farm unless they are shelved.
+
+        Unattended editors, such as the farm job of Submit Movie Render
+        Queue Asset, have no one to ask, so they submit without Perforce
+        when it fails and without the open files.
+
+        :return: (PerforceState or None, shelved changelist), or (False, "")
+            when the user cancels
+        """
+        unattended = unreal.SystemLibrary.is_unattended()
+        try:
+            perforce = perforce_job.get_perforce_state()
+        except RuntimeError as err:
+            unreal.log_warning(f"Submitting without Perforce: {err}")
+            if unattended:
+                return None, ""
+            answer = unreal.EditorDialog.show_message(
+                "Perforce not available",
+                f"{err}\n\nSubmit without Perforce? Workers then render the files at "
+                f"the job's paths, not the changelist your workspace has.",
+                unreal.AppMsgType.YES_NO,
+                unreal.AppReturnType.NO,
+            )
+            return (None, "") if answer == unreal.AppReturnType.YES else (False, "")
+        if not perforce or not (perforce.opened_files or perforce.unopened_files):
+            return perforce, ""
+        names = [opened["depotFile"] for opened in perforce.opened_files] + [
+            f"{unopened['depotFile']} (not opened)" for unopened in perforce.unopened_files
+        ]
+        if unattended:
+            unreal.log_warning(f"Submitting without {len(names)} files that are not submitted to Perforce.")
+            return perforce, ""
+
+        listed = "\n".join(names[:10]) + ("\n..." if len(names) > 10 else "")
+        not_opened = (
+            f" Files that are not opened, because they were made writable or are new, are opened "
+            f"for edit or add first."
+            if perforce.unopened_files else ""
+        )
+        answer = unreal.EditorDialog.show_message(
+            "Files not submitted to Perforce",
+            f"{len(names)} files are changed but not submitted to Perforce. The farm "
+            f"renders changelist {perforce.changelist}, which doesn't have these "
+            f"changes:\n\n{listed}\n\nShelve the files so the farm renders them "
+            f"too?{not_opened} Your files stay open as they are.",
+            unreal.AppMsgType.YES_NO_CANCEL,
+            unreal.AppReturnType.NO,
+        )
+        if answer == unreal.AppReturnType.CANCEL:
+            return False, ""
+        if answer != unreal.AppReturnType.YES:
+            unreal.log_warning(f"Submitting without {len(names)} files that are not submitted to Perforce.")
+            return perforce, ""
+
+        perforce.open_unopened_files()
+        shelved_changelist = perforce.shelve_opened_files(
+            f"Shelved for a Deadline render of changelist {perforce.changelist}"
+        )
+        unreal.log(f"Shelved {len(names)} open files in changelist {shelved_changelist}")
+        return perforce, shelved_changelist
+
+    def submit_job(self, job, deadline_job, command_args, deadline_service,
+                   perforce=None, shelved_changelist="", dependencies=()):
         """
         Submit a new Job to Deadline
         :param job: Queued job to submit
         :param deadline_job: Deadline job object
         :param list[str] command_args: Commandline arguments to configure for the Deadline Job
         :param deadline_service: An instance of the deadline service object
+        :param perforce: The editor's Perforce workspace, or None
+        :param str shelved_changelist: Shelved changelist for the workers
+        :param list[str] dependencies: Deadline jobs this job waits for, on top
+            of the preset's
         :returns: Deadline Job ID
         :rtype: str
         """
+        # Each job adds its own arguments, so the list shared by all jobs in
+        # the queue is copied
+        command_args = list(command_args)
 
         # Get the Job Info and plugin Info
-        # If we have a preset set on the job, get the deadline submission details
         try:
-            job_info, plugin_info = get_deadline_info_from_preset(job_preset_struct=job.get_deadline_job_preset_struct_with_overrides())
+            if hasattr(job, "batch_name"):
+                batch_name = job.batch_name
+                preset_struct = job.get_deadline_job_preset_struct_with_overrides()
+            else:
+                # Plain jobs take the preset the command line gave them once,
+                # else the project's, else an empty one that uses the
+                # submitter's editor and project
+                batch_name, job_preset = utils.remote_job_settings.pop(job.get_path_name(), ("", None))
+                job_preset = (
+                    job_preset
+                    or unreal.get_default_object(unreal.MoviePipelineDeadlineSettings).default_job_preset
+                    or unreal.get_default_object(unreal.DeadlineJobPreset)
+                )
+                preset_name = "an empty preset" if job_preset.get_name().startswith("Default__") else f"`{job_preset.get_name()}`"
+                unreal.log_warning(f"`{job.job_name}` is not a Deadline job, it is submitted with {preset_name}.")
+                preset_struct = job_preset.job_preset_struct
+            job_info, plugin_info = get_deadline_info_from_preset(job_preset_struct=preset_struct)
 
         # Fail the submission if any errors occur
         except Exception as err:
@@ -261,40 +543,35 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # check for required fields in pluginInfo
-        if "Executable" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"Executable\" key")
-        elif not plugin_info["Executable"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tExecutable value cannot be empty")
-        if "ProjectFile" not in plugin_info:
-            raise RuntimeError("An error occurred formatting the Plugin Info string. \n\tMissing \"ProjectFile\" key")
-        elif not plugin_info["ProjectFile"]:
-            raise RuntimeError(f"An error occurred formatting the Plugin Info string. \n\tProjectFile value cannot be empty")
+        command_args = leave_out_arguments(command_args, preset_struct.editor_arguments_to_leave_out)
+
+        fill_empty_paths(plugin_info)
+
+        # Workers sync their own workspace to the editor's changelist
+        if perforce:
+            plugin_info.update(perforce.plugin_info(plugin_info, shelved_changelist))
 
         # Update the job info with overrides from the UI
-        if job.batch_name:
-            job_info["BatchName"] = job.batch_name
+        if batch_name:
+            job_info["BatchName"] = batch_name
 
         if hasattr(job, "comment") and not job_info.get("Comment"):
             job_info["Comment"] = job.comment
 
-        if not job_info.get("Name") or job_info["Name"] == "Untitled":
+        # A queue job keeps its own name after the preset's job name, so jobs
+        # that share a preset, such as the tiles of a panorama, can be told apart
+        preset_name = job_info.get("Name", "")
+        if not preset_name or preset_name == "Untitled" or job.job_name.startswith(preset_name):
             job_info["Name"] = job.job_name
+        elif job.job_name:
+            job_info["Name"] = f"{preset_name} - {job.job_name}"
 
         if job.author:
             job_info["UserName"] = job.author
 
-        if unreal.Paths.is_project_file_path_set():
-            # Trim down to just "Game.uproject" instead of absolute path.
-            game_name_or_project_file = (
-                unreal.Paths.convert_relative_path_to_full(
-                    unreal.Paths.get_project_file_path()
-                )
-            )
-
-        else:
-            raise RuntimeError(
-                "Failed to get a project name. Please set a project!"
+        if dependencies:
+            job_info["JobDependencies"] = ",".join(
+                filter(None, [job_info.get("JobDependencies", ""), *dependencies])
             )
 
         # Create a new queue with only this job in it and save it to disk,
@@ -302,6 +579,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         new_queue = unreal.MoviePipelineQueue()
         new_job = new_queue.duplicate_job(job)
 
+        saved_at = time.time()
         duplicated_queue, manifest_path = unreal.MoviePipelineEditorLibrary.save_queue_to_manifest_file(
             new_queue
         )
@@ -312,31 +590,44 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         serialized_pipeline = unreal.MoviePipelineEditorLibrary.convert_manifest_file_to_string(
             manifest_path
         )
-
-        # Loop through our settings in the job and let them modify the command
-        # line arguments/params.
-        new_job.get_configuration().initialize_transient_settings()
-        # Look for our Game Override setting to pull the game mode to start
-        # with. We start with this game mode even on a blank map to override
-        # the project default from kicking in.
-        game_override_class = None
-
-        out_url_params = []
-        out_command_line_args = []
-        out_device_profile_cvars = []
-        out_exec_cmds = []
-        for setting in new_job.get_configuration().get_all_settings():
-
-            out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
-                out_url_params,
-                out_command_line_args,
-                out_device_profile_cvars,
-                out_exec_cmds,
+        # Unreal doesn't say when it couldn't write the file. It then reads
+        # nothing, or the file of an earlier submission, and workers would
+        # render nothing or another job.
+        full_manifest_path = unreal.Paths.convert_relative_path_to_full(manifest_path)
+        if (
+            not serialized_pipeline
+            or not os.path.isfile(full_manifest_path)
+            or os.path.getmtime(full_manifest_path) < saved_at - 2
+        ):
+            raise RuntimeError(
+                f"Could not save `{job.job_name}` to `{full_manifest_path}`. Unreal's Saved folder must be writable: "
+                f"when the project is read-only, start Unreal with -UserDir=<a writable folder>."
             )
 
-            # Set the game override
-            if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                game_override_class = setting.game_mode_override
+        # Let the job's settings add to the command line, like Movie Render
+        # Queue's own new process executor. Graph and Basic jobs get them from
+        # their Globals nodes.
+        _, out_command_line_args, out_device_profile_cvars, out_exec_cmds, error = (
+            unreal.MoviePipelineDeadlineLibrary.get_new_process_arguments(new_job)
+        )
+        if error:
+            raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
+
+        # Look for our Game Override setting to pull the game mode to start
+        # with. We start with this game mode even on a blank map to override
+        # the project default from kicking in. Graph and Basic jobs boot the
+        # movie pipeline game mode like Unreal's own executor does, and get
+        # their graph's game mode when the render loads the map.
+        game_override_class = None
+        if not (new_job.is_using_graph_configuration() or utils.is_using_basic_configuration(new_job)):
+            for setting in new_job.get_configuration().get_all_settings():
+                if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
+                    game_override_class = setting.soft_game_mode_override
+
+        # Jobs without a game override setting, or with its game mode cleared,
+        # boot into the movie pipeline game mode like Unreal's own executor.
+        if not game_override_class:
+            game_override_class = unreal.MoviePipelineGameMode.static_class()
 
         # This triggers the editor to start looking for render jobs when it
         # finishes loading.
@@ -385,18 +676,16 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             unreal.log_warning("No shots enabled in shot mask, not submitting.")
             return
 
-        # Divide the job to render by the chunk size
-        # i.e {"O": "my_new_shot"} or {"0", "shot_1,shot_2,shot_4"}
+        # Each task renders Chunk Size shots, keyed by task id, i.e
+        # {"0": "shot_1,shot_2", "1": "shot_3"}. Deadline makes one task per
+        # "frame", so the chunking is done here and Deadline's is turned off.
         chunk_size = int(job_info.get("ChunkSize", 1))
         shots = {}
-        frame_list = []
         for index in range(0, len(shots_to_render), chunk_size):
+            shots[str(len(shots))] = ",".join(shots_to_render[index : index + chunk_size])
 
-            shots[str(index)] = ",".join(shots_to_render[index : index + chunk_size])
-
-            frame_list.append(str(index))
-
-        job_info["Frames"] = ",".join(frame_list)
+        job_info["Frames"] = f"0-{len(shots) - 1}"
+        job_info["ChunkSize"] = "1"
 
         # Get the current index of the ExtraInfoKeyValue pair, we will
         # increment the index, so we do not stomp other settings
@@ -410,30 +699,52 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # by one
         current_index = max(extra_info_key_indexs) + 1 if extra_info_key_indexs else 0
 
-        # Put the serialized Queue into the Job data but hidden from
-        # Deadline UI
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"serialized_pipeline={serialized_pipeline}"
+        # The serialized queue and the shots of each task go into the job's
+        # extra info, which the Deadline UI doesn't show
+        extra_info = [f"serialized_pipeline={serialized_pipeline}", f"shot_info={json.dumps(shots)}"]
 
-        # Increment the index
-        current_index += 1
+        # The worker applies Deadline's path mapping to the output directory
+        # override, so the job's own output directory is sent as one too
+        output_directory = utils.get_output_directory(new_job)
+        # Graph jobs set their file name format per output node
+        file_name_format = "" if unreal.MoviePipelineDeadlineLibrary.get_graph_config(new_job) else utils.get_file_name_format(new_job)
+        try:
+            pinned_output = utils.pin_output_version(new_job, output_directory, file_name_format)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the version of `{job.job_name}`, each task picks its own: {err}")
+            pinned_output = (output_directory, file_name_format)
+        pinned = pinned_output != (output_directory, file_name_format)
+        if pinned:
+            unreal.log(f"`{job.job_name}` renders to `{unreal.Paths.combine(list(pinned_output))}`")
+        output_directory, pinned_format = pinned_output
+        if output_directory:
+            extra_info.append(f"output_directory_override={output_directory}")
 
-        # Put the shot info in the job extra info keys
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"shot_info={json.dumps(shots)}"
-        current_index += 1
+        # A pinned file name format is sent as an override too
+        format_override = pinned_format if pinned_format != file_name_format else getattr(new_job, "filename_format_override", "")
+        if format_override:
+            extra_info.append(f"filename_format_override={format_override}")
+        for index, value in enumerate(extra_info, current_index):
+            job_info[f"ExtraInfoKeyValue{index}"] = value
 
-        # Set the job output directory override on the deadline job
-        if hasattr(new_job, "output_directory_override"):
-            if new_job.output_directory_override.path:
-                job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={new_job.output_directory_override.path}"
-
-                current_index += 1
-
-        # Set the job filename format override on the deadline job
-        if hasattr(new_job, "filename_format_override"):
-            if new_job.filename_format_override:
-                job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={new_job.filename_format_override}"
-
-                current_index += 1
+        # The Monitor's View Output and Explore Output work from the start.
+        # Workers update them with the files they really write.
+        try:
+            output_paths = utils.resolve_output_paths(new_job, output_directory, pinned_format)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
+            output_paths = []
+        for index, (directory, file_name) in enumerate(output_paths):
+            job_info[f"OutputDirectory{index}"] = directory
+            if file_name:
+                job_info[f"OutputFilename{index}"] = file_name
+            # The folder of a resolved version is made now, so the next
+            # submission of the same output gets the version after it
+            if pinned:
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                except OSError as err:
+                    unreal.log_warning(f"Could not create `{directory}`: {err}")
 
         # Build the command line arguments the remote machine will use.
         # The Deadline plugin will provide the executable since it is local to
@@ -442,10 +753,6 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         # Get the current commandline args from the plugin info
         plugin_info_cmd_args = [plugin_info.get("CommandLineArguments", "")]
-
-        if not plugin_info.get("ProjectFile"):
-            project_file = plugin_info.get("ProjectFile", game_name_or_project_file)
-            plugin_info["ProjectFile"] = project_file
 
         # This is the map included in the plugin to boot up to.
         project_cmd_args = [

@@ -2,7 +2,6 @@
 
 # Built-in
 import argparse
-import re
 from pathlib import Path
 from getpass import getuser
 from collections import OrderedDict
@@ -12,6 +11,7 @@ from deadline_service import get_global_deadline_service_instance
 from deadline_job import DeadlineJob
 from deadline_menus import DeadlineToolBarMenu
 from deadline_utils import get_deadline_info_from_preset
+from remote_executor import fill_empty_paths, leave_out_arguments, remove_local_arguments
 
 # Third Party
 import unreal
@@ -82,9 +82,8 @@ def _execute_submission(args):
 
     unreal.log("Executing job submission")
 
-    job_info, plugin_info = get_deadline_info_from_preset(
-        job_preset=unreal.load_asset(args.submission_job_preset)
-    )
+    submission_preset = unreal.load_asset(args.submission_job_preset)
+    job_info, plugin_info = get_deadline_info_from_preset(job_preset=submission_preset)
 
     # Due to some odd behavior in how Unreal passes string to the argparse,
     # it adds extra quotes to the string, so we will strip the quotes out to get
@@ -111,18 +110,8 @@ def _execute_submission(args):
     )
     inherited_cmds = in_process_executor_settings.inherited_command_line_arguments
 
-    # Sanitize the commandline by removing any execcmds that may
-    # have passed through the commandline.
-    # We remove the execcmds because, in some cases, users may execute a
-    # script that is local to their editor build for some automated
-    # workflow but this is not ideal on the farm. We will expect all
-    # custom startup commands for rendering to go through the `Start
-    # Command` in the MRQ settings.
-    inherited_cmds = re.sub(
-        ".(?P<cmds>-execcmds=[\w\W]+[\'\"])",
-        "",
-        inherited_cmds
-    )
+    # Leave out what only the submitting editor needs, like its own scripts
+    inherited_cmds = remove_local_arguments(inherited_cmds)
 
     command_args.extend(inherited_cmds.split(" "))
     command_args.extend(
@@ -130,6 +119,7 @@ def _execute_submission(args):
             " "
         )
     )
+    command_args = leave_out_arguments(command_args, submission_preset.job_preset_struct.editor_arguments_to_leave_out)
 
     # Build out custom queue command that will be used to render the queue on
     # the farm.
@@ -165,23 +155,7 @@ def _execute_submission(args):
     # Remove all duplicates from the command args
     full_cmd_args = " ".join(list(OrderedDict.fromkeys(command_args)))
 
-    # Get the current launched project file
-    if unreal.Paths.is_project_file_path_set():
-        # Trim down to just "Game.uproject" instead of absolute path.
-        game_name_or_project_file = (
-            unreal.Paths.convert_relative_path_to_full(
-                unreal.Paths.get_project_file_path()
-            )
-        )
-
-    else:
-        raise RuntimeError(
-            "Failed to get a project name. Please specify a project!"
-        )
-
-    if not plugin_info.get("ProjectFile"):
-        project_file = plugin_info.get("ProjectFile", game_name_or_project_file)
-        plugin_info["ProjectFile"] = project_file
+    fill_empty_paths(plugin_info)
 
     # Update the plugin info. "CommandLineMode" tells Deadline to not use an
     # interactive process to execute the job but launch it like a shell

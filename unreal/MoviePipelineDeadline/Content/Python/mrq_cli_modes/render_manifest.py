@@ -9,7 +9,7 @@ from getpass import getuser
 from pathlib import Path
 
 from .render_queue_jobs import render_jobs
-from .utils import movie_pipeline_queue
+from .utils import enable_shots, movie_pipeline_queue
 
 
 def setup_manifest_parser(subparser):
@@ -94,31 +94,15 @@ def render_queue_manifest(
     else:
         raise RuntimeError("There are no jobs in the queue!!")
 
-    # MRQ added the ability to enable and disable jobs. Check to see if a job
-    # is disabled and enable it.
-    # The assumption is we want to render this particular job.
-    # Note this try except block is for backwards compatibility
-    try:
-        if not render_job.enabled:
-            render_job.enabled = True
-    except AttributeError:
-        pass
+    # Render the job even when it was unchecked in the queue
+    render_job.set_is_enabled(True)
 
     # Set the author on the job
     render_job.author = user or getuser()
 
-    # If we have a shot list, iterate over the shots in the sequence
-    # and disable anything that's not in the shot list. If no shot list is
-    # provided render all the shots in the sequence
+    # Without a shot list, render all the shots in the sequence
     if shots:
-        for shot in render_job.shot_info:
-            if shot.inner_name in shots or (shot.outer_name in shots):
-                shot.enabled = True
-            else:
-                unreal.log_warning(
-                    f"Disabling shot `{shot.inner_name}` from current render job `{render_job.job_name}`"
-                )
-                shot.enabled = False
+        enable_shots(render_job, shots)
 
     try:
         # Execute the render.

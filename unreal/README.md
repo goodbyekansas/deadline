@@ -16,13 +16,18 @@ Although usage documentation for this plugin is a work in progress,
 it does not limit the use of other Deadline service features. 
 This plugin serves as an example of how to use the aforementioned Deadline services.
 
-> **_Note:_** 
-> Currently, it is recommended to build the Engine from source as the current 
-> state of the plugins do not have compiled versions for the released Editor binaries. 
-> Building the Engine from source allows you to install the necessary dependencies 
-> for compiling the Engine plugins locally. This issue will be remedied in future releases. Follow 
-> the instructions on [Downloading Unreal Engine Source Code](https://docs.unrealengine.com/5.1/en-US/downloading-unreal-engine-source-code/) 
-> to download the Engine versions from source and build the Engine locally.
+# Building the plugins
+
+Build both plugins once per engine version with `Build-DeadlinePlugins.ps1`
+(PowerShell 7 on Linux and Mac, or Windows PowerShell), and put the output into
+the engine, for example `Engine/Plugins/Marketplace/Deadline`, or into a
+project's `Plugins` folder. Artists then don't need a compiler:
+
+```powershell
+.\Build-DeadlinePlugins.ps1 -EngineRoot D:\UnrealEngine -Output D:\Build\Deadline
+```
+
+See "Building the plugins" in `docs/source/unreal/01-setup.rst`.
 
 # Local Testing
 

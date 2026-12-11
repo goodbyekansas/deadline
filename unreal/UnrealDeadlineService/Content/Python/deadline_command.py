@@ -39,67 +39,45 @@ class DeadlineCommand:
         
         return deadlineCommand
 
+    def _run(self, args):
+        """
+        Runs deadlinecommand and returns its output
+
+        :param list args: Arguments after deadlinecommand
+        :return: str, the standard output
+        """
+        args = [self.deadlineCommand] + args
+        logger.debug(f"Running deadlinecommand with subprocess args: {args}")
+        try:
+            # A minute is plenty, while an unreachable repository would
+            # otherwise freeze the editor
+            result = subprocess.run(
+                args, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, encoding="utf-8", errors="replace"
+            )
+        except FileNotFoundError:
+            raise RuntimeError(
+                f"Could not find `{self.deadlineCommand}`. Install the Deadline client, or set DEADLINE_PATH to its "
+                f"bin folder."
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("deadlinecommand did not answer within a minute. Can this machine reach the repository?")
+        if result.returncode:
+            raise RuntimeError(f"deadlinecommand failed: {(result.stdout + result.stderr).strip()}")
+        return result.stdout
+
     def get_repository_path(self, subdir = None):
-    
-        startupinfo = None
-
-        args = [self.deadlineCommand, "-GetRepositoryPath "]   
-        if subdir != None and subdir != "":
+        args = ["-GetRepositoryPath"]
+        if subdir:
             args.append(subdir)
+        return self._run(args).replace("\r", "").replace("\n", "").replace("\\", "/")
 
-        # Specifying PIPE for all handles to workaround a Python bug on Windows. The unused handles are then closed immediatley afterwards.
-        logger.debug(f"Getting repository path via deadlinecommand with subprocess args: {args}")
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-
-        proc.stdin.close()
-        proc.stderr.close()
-
-        output = proc.stdout.read()
-
-        path = output.decode("utf_8")
-        path = path.replace("\r","").replace("\n","").replace("\\","/")
-
-        return path
-    
     def get_pools(self):
-        startupinfo = None
+        return [line.strip() for line in self._run(["-GetPoolNames"]).splitlines() if line.strip()]
 
-        args = [self.deadlineCommand, "-GetPoolNames"]   
-
-        # Specifying PIPE for all handles to workaround a Python bug on Windows. The unused handles are then closed immediatley afterwards.
-        logger.debug(f"Getting pools via deadlinecommand with subprocess args: {args}")
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-
-        proc.stdin.close()
-        proc.stderr.close()
-
-        output = proc.stdout.read()
-
-        path = output.decode("utf_8")
-
-        return path.split(os.linesep)
-    
     def get_groups(self):
-        startupinfo = None
+        return [line.strip() for line in self._run(["-GetGroupNames"]).splitlines() if line.strip()]
 
-        args = [self.deadlineCommand, "-GetGroupNames"]   
-
-        # Specifying PIPE for all handles to workaround a Python bug on Windows. The unused handles are then closed immediatley afterwards.
-        logger.debug(f"Getting groupsvia deadlinecommand with subprocess args: {args}")
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-
-        proc.stdin.close()
-        proc.stderr.close()
-
-        output = proc.stdout.read()
-
-        path = output.decode("utf_8")
-
-        return path.split(os.linesep)
-    
     def submit_job(self, job_data):
-        startupinfo = None
-
         # cast dict to list of strings equivilent to job file and plugin file
         job_info = [k+'='+v.replace("\n","").replace("\r","").replace("\t","")+'\n' for k, v in job_data["JobInfo"].items()]
         plugin_info = [k+'='+v.replace("\n","").replace("\r","").replace("\t","")+'\n' for k, v in job_data["PluginInfo"].items()]
@@ -109,32 +87,20 @@ class DeadlineCommand:
             logger.debug(f"Creating temporary plugin file {f_plugin.name}")
             f_job.writelines(job_info)
             f_plugin.writelines(plugin_info)
-            
+
             f_job.close()
             f_plugin.close()
 
-            args = [self.deadlineCommand, "-SubmitJob", f_job.name, f_plugin.name]   
-            args.extend(job_data["aux_files"]) if "aux_files" in job_data else None  #  If aux files present extend args
-            # Specifying PIPE for all handles to workaround a Python bug on Windows. The unused handles are then closed immediatley afterwards.
-            logger.debug(f"Submitting job via deadlinecommand with subprocess args: {args}")
-            proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startupinfo)
-            
-            # On windows machines Temproary files cannot be opened by multiple processes so we cann use the delete=True flag and must clean up the tmp files ourselves.
-            # https://docs.python.org/3/library/tempfile.html#tempfile.NamedTemporaryFile
-            proc.wait()
+        # On windows machines Temproary files cannot be opened by multiple processes so we cann use the delete=True flag and must clean up the tmp files ourselves.
+        # https://docs.python.org/3/library/tempfile.html#tempfile.NamedTemporaryFile
+        try:
+            output = self._run(["-SubmitJob", f_job.name, f_plugin.name] + job_data.get("aux_files", []))
+        finally:
             os.remove(f_job.name)
             os.remove(f_plugin.name)
-            logger.debug(f"Removed temporary job file {f_job.name}")
-            logger.debug(f"Removed temporary plugin file {f_plugin.name}")
 
-
-        proc.stdin.close()
-        proc.stderr.close()
-
-        output = proc.stdout.read()
-        job_ids = []
-        for line in output.decode("utf_8").split(os.linesep):
-            if line.startswith("JobID"):
-                job_ids.append(line.split("=")[1].strip())
-
-        return min(job_ids)
+        job_ids = [line.split("=", 1)[1].strip() for line in output.splitlines() if line.startswith("JobID=")]
+        if not job_ids:
+            # deadlinecommand says why the repository refused the job
+            raise RuntimeError(f"Deadline did not accept the job: {output.strip()}")
+        return job_ids[0]
