@@ -424,14 +424,14 @@ def resolve_graph_output_directory(job, graph, directory=None):
     return directory
 
 
-def resolve_next_version(job, directory):
+def resolve_next_version(job, path):
     """
     Resolves the version a job renders as next, the way Unreal does when a
     render starts: one higher than the highest vNNN next to the folder of the
     {version} token, or the job's own version when auto versioning is off
 
     :param job: unreal.MoviePipelineExecutorJob
-    :param str directory: Output directory with a {version} token
+    :param str path: Output path with a {version} token
     :return: int, -1 when it can't be resolved
     """
     version = -1
@@ -440,7 +440,7 @@ def resolve_next_version(job, directory):
         params = graph_resolve_params(job, graph)
         if not params:
             return version
-        params.file_name_override = directory
+        params.file_name_override = path
         # Unreal takes the highest version of all branches
         for branch in params.evaluated_config.get_branch_names():
             identifier = params.render_data_identifier
@@ -458,14 +458,29 @@ def resolve_next_version(job, directory):
         params.camera_name_override = shot.inner_name
         params.shot_name_override = shot.outer_name
         params.initialization_time = unreal.MathLibrary.utc_now()
-        params.file_name_override = directory
+        params.file_name_override = path
         version = max(version, unreal.MoviePipelineLibrary.resolve_version_number(params, True))
     return version
 
 
-def pin_output_version(job, directory):
+def get_file_name_format(job):
     """
-    Puts the version a job renders as into its output directory
+    Returns the file name format a classic job renders with, before Unreal
+    resolves its {tokens}
+
+    :param job: unreal.MoviePipelineExecutorJob with a classic configuration
+    :return: str
+    """
+    override = getattr(job, "filename_format_override", "")
+    if override:
+        return override
+    return job.get_configuration().find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting).file_name_format
+
+
+def pin_output_version(job, directory, file_name_format=""):
+    """
+    Puts the version a job renders as into its output directory and file
+    name format
 
     Unreal resolves {version} when a render starts, so each task of a job on
     the farm would pick a version of its own. With the version resolved once
@@ -474,17 +489,21 @@ def pin_output_version(job, directory):
 
     :param job: unreal.MoviePipelineExecutorJob
     :param str directory: Output directory, before Unreal resolves its {tokens}
-    :return: str, the directory with the version, or as it was when it has no
-        {version} token
+    :param str file_name_format: File name format, before Unreal resolves its
+        {tokens}
+    :return: tuple of the directory and file name format with the version, or
+        as they were when they have no {version} token
     """
-    if not directory or not VERSION_TOKEN.search(directory):
-        return directory
-    version = resolve_next_version(job, directory)
+    path = unreal.Paths.combine([directory, file_name_format]) if file_name_format else directory
+    if not path or not VERSION_TOKEN.search(path):
+        return directory, file_name_format
+    version = resolve_next_version(job, path)
     if version < 0:
         unreal.log_warning(f"Could not resolve the version of `{job.job_name}`, each task picks its own.")
-        return directory
+        return directory, file_name_format
     # The format Unreal gives {version}
-    return VERSION_TOKEN.sub(f"v{version:03d}", directory)
+    version_name = f"v{version:03d}"
+    return VERSION_TOKEN.sub(version_name, directory), VERSION_TOKEN.sub(version_name, file_name_format)
 
 
 def resolve_output_file(job, shot, extension, directory, file_name_format, initialization_time=None):
@@ -521,7 +540,7 @@ def resolve_output_file(job, shot, extension, directory, file_name_format, initi
     return [os.path.normpath(p).replace("\\", "/") for p in paths]
 
 
-def resolve_output_paths(job, directory=None):
+def resolve_output_paths(job, directory=None, file_name_format=None):
     """
     Resolves where a job will write, before it renders, with its output
     overrides. Graph and Basic jobs only give their directory.
@@ -531,6 +550,8 @@ def resolve_output_paths(job, directory=None):
 
     :param job: unreal.MoviePipelineExecutorJob
     :param str directory: Output directory to resolve instead of the job's
+    :param str file_name_format: File name format to resolve instead of the
+        job's
     :return: list of (directory, file name) tuples, the file name empty for
         a directory only
     """
@@ -541,8 +562,7 @@ def resolve_output_paths(job, directory=None):
         return [(os.path.normpath(resolved).replace("\\", "/"), "")] if resolved else []
 
     configuration = job.get_configuration()
-    output_setting = configuration.find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
-    file_name_format = getattr(job, "filename_format_override", "") or output_setting.file_name_format
+    file_name_format = file_name_format or get_file_name_format(job)
     extensions = []
     for setting in configuration.get_all_settings():
         if not setting.is_enabled():

@@ -747,30 +747,31 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         # The worker applies Deadline's path mapping to the output directory
         # override, so the job's own output directory is sent as one too
         output_directory = utils.get_output_directory(new_job)
+        # Graph jobs set their file name format per output node
+        file_name_format = "" if utils.get_graph_config(new_job) else utils.get_file_name_format(new_job)
         try:
-            pinned_directory = utils.pin_output_version(new_job, output_directory)
+            pinned_output = utils.pin_output_version(new_job, output_directory, file_name_format)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the version of `{job.job_name}`, each task picks its own: {err}")
-            pinned_directory = output_directory
-        pinned = pinned_directory != output_directory
+            pinned_output = (output_directory, file_name_format)
+        pinned = pinned_output != (output_directory, file_name_format)
         if pinned:
-            unreal.log(f"`{job.job_name}` renders to `{pinned_directory}`")
-            output_directory = pinned_directory
+            unreal.log(f"`{job.job_name}` renders to `{unreal.Paths.combine(list(pinned_output))}`")
+        output_directory, pinned_format = pinned_output
         if output_directory:
             job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={output_directory}"
             current_index += 1
 
-        # Set the job filename format override on the deadline job
-        if hasattr(new_job, "filename_format_override"):
-            if new_job.filename_format_override:
-                job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={new_job.filename_format_override}"
-
-                current_index += 1
+        # A pinned file name format is sent as an override too
+        format_override = pinned_format if pinned_format != file_name_format else getattr(new_job, "filename_format_override", "")
+        if format_override:
+            job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={format_override}"
+            current_index += 1
 
         # The Monitor's View Output and Explore Output work from the start.
         # Workers update them with the files they really write.
         try:
-            output_paths = utils.resolve_output_paths(new_job, output_directory)
+            output_paths = utils.resolve_output_paths(new_job, output_directory, pinned_format)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
             output_paths = []
