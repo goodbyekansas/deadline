@@ -30,7 +30,8 @@ class MRQRender(BaseRPC):
         self._render_cmd = ["mrq_cli.py"]
 
         # Keep track of the task data
-        self._shot_data = None
+        self._task_data = None
+        self._report_outputs = True
         self._queue = None
         self._manifest = None
         self._sequence_data = None
@@ -76,9 +77,9 @@ class MRQRender(BaseRPC):
             if not serialized_pipeline:
                 return
 
-            unreal.log(
-                f"Executing Serialized Pipeline: `{serialized_pipeline}`"
-            )
+            # The pipeline of a job with many queue jobs is megabytes long.
+            # Get Unreal Movie Pipeline Manifest in the Monitor saves it.
+            unreal.log(f"Executing a serialized pipeline of {len(serialized_pipeline)} characters")
 
             # create temp manifest folder
             movieRenderPipeline_dir = os.path.join(
@@ -111,19 +112,35 @@ class MRQRender(BaseRPC):
         Starts the render execution
         """
 
-        # shots are listed as a dictionary of task id -> shotnames
-        # i.e {"O": "my_new_shot"} or {"20", "shot_1,shot_2,shot_4"}
+        # task_info holds what each task renders, by task id: the index of
+        # the queue job in the serialized pipeline, its shots, its frames and
+        # its output overrides. Jobs submitted before it have shot_info, with
+        # the shots of each task, i.e {"0": "shot_1,shot_2"}, and the output
+        # overrides of the whole job.
+        if not self._task_data:
+            task_info = self.proxy.get_job_extra_info_key_value("task_info")
+            if task_info:
+                self._task_data = json.loads(task_info)
+            else:
+                self._task_data = {
+                    task: {
+                        "shots": shots.split(","),
+                        "output_directory": self.proxy.get_job_extra_info_key_value("output_directory_override"),
+                        "file_name_format": self.proxy.get_job_extra_info_key_value("filename_format_override"),
+                    }
+                    for task, shots in json.loads(self.proxy.get_job_extra_info_key_value("shot_info")).items()
+                }
+            # A job of one queue job reports the files its tasks write. In
+            # a job of many, each task would replace the files of the others.
+            self._report_outputs = len({task.get("job", 0) for task in self._task_data.values()}) == 1
 
-        # Get the task data and cache it
-        if not self._shot_data:
-            self._shot_data = json.loads(
-                self.proxy.get_job_extra_info_key_value("shot_info")
-            )
+        current_task_data = self._task_data.get(str(self.current_task_id))
+        if not current_task_data:
+            self.proxy.fail_render("There are no task data to execute!")
+            return
 
         # Get any output overrides
-        output_dir = self.proxy.get_job_extra_info_key_value(
-            "output_directory_override"
-        )
+        output_dir = current_task_data.get("output_directory")
 
         # Resolve any path mappings in the directory name. The server expects
         # a list of paths, but we only ever expect one. So wrap it in a list
@@ -133,9 +150,7 @@ class MRQRender(BaseRPC):
             output_dir = output_dir[0]
 
         # Get the filename format
-        filename_format = self.proxy.get_job_extra_info_key_value(
-            "filename_format_override"
-        )
+        filename_format = current_task_data.get("file_name_format")
 
         # Resolve any path mappings in the filename. The server expects
         # a list of paths, but we only ever expect one. So wrap it in a list
@@ -143,14 +158,7 @@ class MRQRender(BaseRPC):
             filename_format = self.proxy.check_path_mappings([filename_format])
             filename_format = filename_format[0]
 
-        # get the shots for the current task
-        current_task_data = self._shot_data.get(str(self.current_task_id), None)
-
-        if not current_task_data:
-            self.proxy.fail_render("There are no task data to execute!")
-            return
-
-        shots = current_task_data.split(",")
+        shots = current_task_data["shots"]
 
         if self._get_queue():
             return self.render_queue(
@@ -165,7 +173,9 @@ class MRQRender(BaseRPC):
                 self._get_serialized_pipeline(),
                 shots,
                 output_dir_override=output_dir if output_dir else None,
-                filename_format_override=filename_format if filename_format else None
+                filename_format_override=filename_format if filename_format else None,
+                job_index=current_task_data.get("job", 0),
+                frames=current_task_data.get("frames"),
             )
 
         if not self._get_sequence_data():
@@ -240,7 +250,9 @@ class MRQRender(BaseRPC):
         manifest_file,
         shots,
         output_dir_override=None,
-        filename_format_override=None
+        filename_format_override=None,
+        job_index=0,
+        frames=None,
     ):
         """
         Executes a render using a manifest file
@@ -249,8 +261,10 @@ class MRQRender(BaseRPC):
         :param list shots: Shots to render
         :param str output_dir_override: Movie Pipeline output directory
         :param str filename_format_override: Movie Pipeline filename format override
+        :param int job_index: The queue job of the manifest to render
+        :param list frames: First frame and the frame after the last, or None
         """
-        unreal.log(f"Rendering shots: {shots}")
+        unreal.log(f"Rendering shots {shots} of job {job_index}" + (f", frames {frames[0]} to {frames[1] - 1}" if frames else ""))
 
         # Get an executor instance
         executor = self._get_executor_instance()
@@ -277,7 +291,9 @@ class MRQRender(BaseRPC):
             user=self.proxy.get_job_user(),
             executor_instance=executor,
             output_dir_override=output_dir_override,
-            output_filename_override=filename_format_override
+            output_filename_override=filename_format_override,
+            job_index=job_index,
+            frames=frames,
         )
 
     def render_sequence(
@@ -393,7 +409,7 @@ class MRQRender(BaseRPC):
                     )
                 )
 
-        if file_patterns:
+        if file_patterns and self._report_outputs:
             unreal.log(f'Updating remote filenames: {", ".join(file_patterns)}')
 
             # Update the paths on the deadline job
@@ -408,15 +424,15 @@ class MRQRender(BaseRPC):
         job never reach Deadline. Send the output directory of a graph job
         instead, while the job is still valid. Jobs with a Basic
         configuration render with a graph that the plugin's C++ library
-        generates, so plugin binaries without it only report graph jobs.
+        generates.
 
         :param job: Movie pipeline executor job
         """
         if not self._progress_tick_handle:
             self._progress_tick_handle = unreal.register_slate_post_tick_callback(self._report_progress)
 
-        graph = utils.get_graph_config(job)
-        if not graph:
+        graph = unreal.MoviePipelineDeadlineLibrary.get_graph_config(job)
+        if not graph or not self._report_outputs:
             return
 
         # Reporting the output must never fail the render
@@ -427,7 +443,6 @@ class MRQRender(BaseRPC):
             return
 
         if directory:
-            directory = os.path.normpath(directory).replace("\\", "/")
             unreal.log(f"Updating remote output directory: {directory}")
             self.proxy.update_job_output_directories([directory])
 

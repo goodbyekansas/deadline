@@ -119,11 +119,7 @@ def _execute_submission(args):
             " "
         )
     )
-    # Plugin binaries older than the Python don't have the property
-    command_args = leave_out_arguments(
-        command_args,
-        getattr(submission_preset.job_preset_struct, "editor_arguments_to_leave_out", []),
-    )
+    command_args = leave_out_arguments(command_args, submission_preset.job_preset_struct.editor_arguments_to_leave_out)
 
     # Build out custom queue command that will be used to render the queue on
     # the farm.

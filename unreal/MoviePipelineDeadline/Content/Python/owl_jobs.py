@@ -43,19 +43,18 @@ def owl_job(job):
     return stage, (folder, output.custom_start_frame, output.custom_end_frame)
 
 
-def stitch_dependencies(job, submitted):
+def stitch_dependencies(job, earlier):
     """
     Makes a stitch job wait for the tile jobs it stitches
 
     :param job: Queued job
-    :param list[tuple] submitted: Queue jobs submitted before it, with their
-        Deadline job ids
-    :return: list of Deadline job ids
+    :param list earlier: Queue jobs before it
+    :return: list of queue jobs
     """
     owl = owl_job(job)
     if not owl or owl[0] != "Stitch":
         return []
-    return [job_id for other, job_id in submitted if owl_job(other) == ("Tile", owl[1])]
+    return [other for other in earlier if owl_job(other) == ("Tile", owl[1])]
 
 
 def intermediate_folder_problems(job):

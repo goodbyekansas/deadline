@@ -110,14 +110,56 @@ Render (Remote)
    see `Before you submit`_. Optionally, override the file name format too.
 #. Click **Render (Remote)**.
 
-Each job in the queue becomes one Deadline job named after the MRQ job, with one
+Each job in the queue becomes a Deadline job named after the MRQ job, with one
 task per shot. When the preset sets a job name, the Deadline job is named
 ``<preset job name> - <MRQ job name>``, unless the MRQ job's name already starts
-with the preset's. Jobs that share a preset, such as the tile jobs of a
-panorama, can then be told apart in the Monitor. With a **Chunk Size** above 1 in the preset, each task renders that
-many shots instead. A task never renders part of a shot. Workers report each
+with the preset's. Jobs that share a preset can then be told apart in the
+Monitor.
+
+With a **Chunk Size** above 1 in the preset, the tasks split the job's frames
+instead: each task renders that many frames of every shot in them, so several
+workers render one long shot together. A job of one shot shows the frames of
+each task in the Monitor. A graph that sets its own frame range is rendered a
+shot per task.
+
+Movie Render Queue treats the first frame of each task like the start of a shot,
+so each task runs the warmup of its anti-aliasing settings again:
+
+- **Render Warm Up Count** frames are rendered and thrown away before the first
+  frame, to build up the history of temporal effects. This costs the same for
+  every task, so keep the chunks long enough to make it worthwhile.
+- **Engine Warm Up Count** holds the sequence at the task's first frame while
+  particles and physics run. They don't get what happened in the frames before,
+  so a simulation can jump where one task's frames end and the next task's
+  begin.
+- With **Use Camera Cut For Warm Up**, the sequence plays from the start of the
+  shot's camera cut up to the task's first frame without rendering, so
+  simulations match the frames before. A task late in a long shot then spends
+  longer on its warmup.
+
+Shots with particles, cloth or physics that run through the shot render a shot
+per task with a **Chunk Size** of 1, unless they use Use Camera Cut For Warm Up.
+
+Jobs submitted together share one Deadline job when their Deadline settings and
+command line are the same and they wait for the same jobs, which wait for them
+in turn. Each of them is then one or more tasks of that job, and a worker keeps
+Unreal open from one task to the next, so it doesn't start Unreal for every job.
+Such a job is named after the jobs' names with the part that differs left out and
+their number added, like ``Dome - tile ... of 4, frames 0-7 (4 jobs)``. Up to 100
+jobs share one Deadline job. Workers report each
 task's progress to Deadline, and the job's output folder can be opened from the
 Monitor.
+
+The first worker that starts a job fills the Extra Info columns of its tasks
+with what each task renders. Show them from the menu of the task list's column
+headers:
+
+- **Job** is the name of the MRQ job.
+- **Shots** lists the shots of the task.
+- **Frames** holds the frames of the task. It is empty when the task renders
+  whole shots of a classic or Basic job.
+- **Output** is the output folder, with the file name format when the job
+  overrides it.
 
 The output overrides work for all three kinds of jobs: a classic preset, a Movie
 Render Graph and the Basic configuration that new jobs get in Unreal Engine 5.8.
@@ -129,8 +171,7 @@ The Monitor's **View Output** and **Explore Output** work as soon as a job is
 submitted. Jobs with a classic preset show their files, such as
 ``shot.####.exr`` and ``shot.mov``, and graph and Basic jobs their output
 folder. Workers update them with the files they write, since time tokens can
-resolve differently by then. For Basic jobs this needs plugin binaries built
-from this version of the plugin.
+resolve differently by then.
 
 A ``{version}`` token in the output directory or file name format is resolved
 when you submit, the same way Unreal does when a render starts: the next version
@@ -147,9 +188,7 @@ Jobs that are unchecked in the queue are not submitted.
 The settings of a job can add to Unreal's command line on the worker, for
 example the scalability and texture streaming of the game overrides. For a
 graph, the nodes on the Globals branch add them, like they do for a local render
-in a new process. This needs plugin binaries built from this version of the
-plugin, see :doc:`/source/unreal/01-setup`. With older binaries, graph jobs render
-without these arguments.
+in a new process.
 
 Plain Movie Render Queue jobs in the queue are submitted with the project's
 default preset, or with an empty preset when the project has none, and get no
@@ -280,9 +319,9 @@ OWL 360 renders
 Off World Live's Livestreaming Toolkit renders a high resolution 360 camera as
 one job per face and tile, which write intermediate files, and a *Final 360
 Stitch* job that joins them. When its job renders on the farm, OWL submits those
-jobs through Render (Remote) as one batch. Each stitch job then waits in
-Deadline for the tile jobs of the same intermediate folder and frame range, so
-it doesn't start before its tiles are rendered. When a stitch job was
+jobs through Render (Remote) as one batch. The tile jobs of each intermediate
+folder and frame range become the tasks of one Deadline job, and the stitch job
+of that range waits for it, so it doesn't start before its tiles are rendered. When a stitch job was
 submitted without them, for example by an editor with an older version of the
 plugin, run the **WaitForEarlierJobsInBatch** job script on it.
 

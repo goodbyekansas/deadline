@@ -98,13 +98,68 @@ def output_directory_problem(directory):
 # Other plugins append functions to these lists, from their init_unreal.py, to
 # take part in submissions without changes to this plugin.
 #
-# job_dependency_hooks: f(job, submitted) -> list of Deadline job ids that the
-# queue job `job` waits for. `submitted` holds a (queue job, Deadline job id)
-# tuple for each job submitted before it from the same queue.
+# job_dependency_hooks: f(job, earlier) -> list of queue jobs from `earlier`
+# that the queue job `job` waits for. `earlier` holds the enabled jobs before
+# it in the queue.
 job_dependency_hooks = []
+# Queue jobs that share a Deadline job, at most. The serialized queue goes into
+# the job's extra info, which a Deadline job keeps in one database document of
+# at most 16 MB, and a queue job takes about 35 KB.
+MAX_QUEUE_JOBS_PER_DEADLINE_JOB = 100
+# Names of the task Extra Info columns, in the order the worker plugin fills
+# them from task_info
+TASK_EXTRA_INFO_NAMES = ("Job", "Shots", "Frames", "Output")
 # job_check_hooks: f(job) -> list of problems with the queue job, shown to the
 # artist before submitting like the checks below.
 job_check_hooks = []
+
+
+def group_jobs(members, dependencies):
+    """
+    Puts the queue jobs that can share a Deadline job together
+
+    Queue jobs share a Deadline job when their Deadline settings and command
+    line are the same and they wait for the same jobs, which wait for them
+    in turn. A worker then starts Unreal once for every task of theirs it
+    renders, like the tiles of one range of a panorama, whose stitch job
+    waits for all of them.
+
+    :param list[dict] members: Queue jobs from prepare_job, with their
+        `index` in the queue
+    :param list[set] dependencies: Indexes of the jobs each job waits for
+    :return: list of lists of members, in the order of the queue
+    """
+    dependents = {}
+    for index, waits_for in enumerate(dependencies):
+        for other in waits_for:
+            dependents.setdefault(other, set()).add(index)
+    groups = OrderedDict()
+    for member in members:
+        index = member["index"]
+        key = (member["key"], tuple(sorted(dependencies[index])), tuple(sorted(dependents.get(index, ()))))
+        chunks = groups.setdefault(key, [[]])
+        if len(chunks[-1]) == MAX_QUEUE_JOBS_PER_DEADLINE_JOB:
+            chunks.append([])
+        chunks[-1].append(member)
+    return sorted((group for chunks in groups.values() for group in chunks), key=lambda group: group[0]["index"])
+
+
+def group_name(names):
+    """
+    Names a Deadline job after the queue jobs it renders
+
+    The part of the names that differs is left out, like the tile in
+    ``Dome - tile ... of 4, frames 0-1 (4 jobs)``.
+
+    :param list[str] names: Names of the queue jobs
+    :return: str
+    """
+    start = os.path.commonprefix(names)
+    rests = [name[len(start):] for name in names]
+    end = os.path.commonprefix([rest[::-1] for rest in rests])[::-1]
+    if not start.strip() and not end.strip():
+        return f"{names[0]} and {len(names) - 1} more"
+    return f"{start}...{end} ({len(names)} jobs)"
 
 
 @unreal.uclass()
@@ -268,67 +323,75 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             self.on_executor_finished_impl()
             return
 
-        skipped = []
-        submitted = []
+        # Unchecked jobs are left out, like Movie Render Queue's own executor does
+        jobs = []
         for job in self.pipeline_queue.get_jobs():
-            # Unchecked jobs are left out, like Movie Render Queue's own executor does
-            if not job.is_enabled():
+            if job.is_enabled():
+                jobs.append(job)
+            else:
                 unreal.log(f"Skipping `{job.job_name}`, which is disabled")
-                continue
 
-            unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
+        skipped = []
+        job = None
+        try:
+            # The jobs before it that each job waits for, by index
+            dependencies = [
+                {jobs.index(other) for hook in job_dependency_hooks for other in hook(job, jobs[:index])}
+                for index, job in enumerate(jobs)
+            ]
+            members = []
+            for index, job in enumerate(jobs):
+                unreal.log(f"Preparing Job `{job.job_name}` for Deadline...")
+                member = self.prepare_job(job, command_args, perforce=perforce, shelved_changelist=shelved_changelist)
+                if member:
+                    members.append(dict(member, index=index))
+                else:
+                    # A job without enabled shots. The other jobs are still submitted.
+                    unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
+                    skipped.append(job.job_name)
+            groups = group_jobs(members, dependencies)
 
-            try:
-                # Create a Deadline job object with the default project level
-                # job info and plugin info
-                deadline_job = DeadlineJob(project_job_info, project_plugin_info)
-
-                dependencies = [
-                    job_id for hook in job_dependency_hooks for job_id in hook(job, list(submitted))
-                ]
-
-                deadline_job_id = self.submit_job(
-                    job, deadline_job, command_args, deadline_service,
-                    perforce=perforce, shelved_changelist=shelved_changelist,
-                    dependencies=dependencies,
+            # Each queue job gets the Deadline id of the job it is in
+            job_ids = {}
+            for group in groups:
+                job = group[0]["job"]
+                unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
+                waits_for = sorted(dependencies[group[0]["index"]] & set(job_ids))
+                deadline_job_id = self.submit_group(
+                    group,
+                    DeadlineJob(project_job_info, project_plugin_info),
+                    deadline_service,
+                    dependencies=list(OrderedDict.fromkeys(job_ids[index] for index in waits_for)),
                 )
+                unreal.log(f"Deadline JobId: {deadline_job_id}")
+                self.job_ids.append(deadline_job_id)
+                for member in group:
+                    job_ids[member["index"]] = deadline_job_id
+                    # Store the Deadline JobId in our job (the one that exists
+                    # in the queue, not the duplicate) so we can match up Movie
+                    # Pipeline jobs with status updates from Deadline.
+                    member["job"].user_data = deadline_job_id
 
-            except Exception as err:
-                unreal.log_error(
-                    f"Failed to submit job `{job.job_name}` to Deadline, aborting render. \n\tError: {str(err)}"
-                )
-                unreal.log_error(traceback.format_exc())
-                self.on_executor_errored_impl(None, True, str(err))
-                # Submitting again would render the jobs that are already on
-                # the farm twice
-                submitted = (
-                    f"\n\nThese jobs were submitted before it and are on the farm: {', '.join(self.job_ids)}."
-                    if self.job_ids else ""
-                )
-                unreal.EditorDialog.show_message(
-                    "Submission Result",
-                    f"Failed to submit job `{job.job_name}` to Deadline with error: {str(err)}{submitted}\n\n"
-                    f"See log for more details.",
-                    unreal.AppMsgType.OK,
-                )
-                self._warn_unused_shelf(shelved_changelist)
-                self.on_executor_finished_impl()
-                return
-
-            if not deadline_job_id:
-                # A job without enabled shots. The other jobs are still submitted.
-                unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
-                skipped.append(job.job_name)
-                continue
-
-            unreal.log(f"Deadline JobId: {deadline_job_id}")
-            self.job_ids.append(deadline_job_id)
-            submitted.append((job, deadline_job_id))
-
-            # Store the Deadline JobId in our job (the one that exists in
-            # the queue, not the duplicate) so we can match up Movie
-            # Pipeline jobs with status updates from Deadline.
-            job.user_data = deadline_job_id
+        except Exception as err:
+            name = job.job_name if job else "the queue"
+            unreal.log_error(f"Failed to submit `{name}` to Deadline, aborting render. \n\tError: {str(err)}")
+            unreal.log_error(traceback.format_exc())
+            self.on_executor_errored_impl(None, True, str(err))
+            # Submitting again would render the jobs that are already on
+            # the farm twice
+            submitted = (
+                f"\n\nThese jobs were submitted before it and are on the farm: {', '.join(self.job_ids)}."
+                if self.job_ids else ""
+            )
+            unreal.EditorDialog.show_message(
+                "Submission Result",
+                f"Failed to submit `{name}` to Deadline with error: {str(err)}{submitted}\n\n"
+                f"See log for more details.",
+                unreal.AppMsgType.OK,
+            )
+            self._warn_unused_shelf(shelved_changelist)
+            self.on_executor_finished_impl()
+            return
 
         # Now that we've sent a job to Deadline, we're going to request a status
         # update on them so that they transition from "Ready" to "Queued" or
@@ -497,20 +560,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         unreal.log(f"Shelved {len(names)} open files in changelist {shelved_changelist}")
         return perforce, shelved_changelist
 
-    def submit_job(self, job, deadline_job, command_args, deadline_service,
-                   perforce=None, shelved_changelist="", dependencies=()):
+    def prepare_job(self, job, command_args, perforce=None, shelved_changelist=""):
         """
-        Submit a new Job to Deadline
+        Gets what a queue job needs on Deadline
+
         :param job: Queued job to submit
-        :param deadline_job: Deadline job object
         :param list[str] command_args: Commandline arguments to configure for the Deadline Job
-        :param deadline_service: An instance of the deadline service object
         :param perforce: The editor's Perforce workspace, or None
         :param str shelved_changelist: Shelved changelist for the workers
-        :param list[str] dependencies: Deadline jobs this job waits for, on top
-            of the preset's
-        :returns: Deadline Job ID
-        :rtype: str
+        :return: dict with the job and its copy (`job`, `new_job`), its
+            `job_info` and `plugin_info`, its `tasks`, its `frames` when
+            the tasks split its frame range, its `outputs` and the `key`
+            of the settings it can share a Deadline job with, or None when
+            no shots are enabled
         """
         # Each job adds its own arguments, so the list shared by all jobs in
         # the queue is copied
@@ -543,10 +605,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                 f"details. \n\tError: {err} "
             )
 
-        # Plugin binaries older than the Python don't have the property
-        command_args = leave_out_arguments(
-            command_args, getattr(preset_struct, "editor_arguments_to_leave_out", [])
-        )
+        command_args = leave_out_arguments(command_args, preset_struct.editor_arguments_to_leave_out)
 
         fill_empty_paths(plugin_info)
 
@@ -572,74 +631,19 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         if job.author:
             job_info["UserName"] = job.author
 
-        if dependencies:
-            job_info["JobDependencies"] = ",".join(
-                filter(None, [job_info.get("JobDependencies", ""), *dependencies])
-            )
-
-        # Create a new queue with only this job in it and save it to disk,
-        # then load it, so we can send it with the REST API
+        # A queue of only this job, so its settings can be evaluated and the
+        # job copied into the queue of the Deadline job it ends up in
         new_queue = unreal.MoviePipelineQueue()
         new_job = new_queue.duplicate_job(job)
 
-        saved_at = time.time()
-        duplicated_queue, manifest_path = unreal.MoviePipelineEditorLibrary.save_queue_to_manifest_file(
-            new_queue
-        )
-
-        # Convert the queue to text (load the serialized json from disk) so we
-        # can send it via deadline, and deadline will write the queue to the
-        # local machines on job startup.
-        serialized_pipeline = unreal.MoviePipelineEditorLibrary.convert_manifest_file_to_string(
-            manifest_path
-        )
-        # Unreal doesn't say when it couldn't write the file. It then reads
-        # nothing, or the file of an earlier submission, and workers would
-        # render nothing or another job.
-        full_manifest_path = unreal.Paths.convert_relative_path_to_full(manifest_path)
-        if (
-            not serialized_pipeline
-            or not os.path.isfile(full_manifest_path)
-            or os.path.getmtime(full_manifest_path) < saved_at - 2
-        ):
-            raise RuntimeError(
-                f"Could not save `{job.job_name}` to `{full_manifest_path}`. Unreal's Saved folder must be writable: "
-                f"when the project is read-only, start Unreal with -UserDir=<a writable folder>."
-            )
-
         # Let the job's settings add to the command line, like Movie Render
-        # Queue's own new process executor. The plugin's C++ library also
-        # covers graph and Basic jobs, whose Globals nodes add the arguments.
-        # Without it (plugin binaries older than the Python), only classic
-        # settings add them.
-        library = getattr(unreal, "MoviePipelineDeadlineLibrary", None)
-        if library:
-            (
-                out_url_params,
-                out_command_line_args,
-                out_device_profile_cvars,
-                out_exec_cmds,
-                error,
-            ) = library.get_new_process_arguments(new_job)
-            if error:
-                raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
-        else:
-            out_url_params = []
-            out_command_line_args = []
-            out_device_profile_cvars = []
-            out_exec_cmds = []
-            new_job.get_configuration().initialize_transient_settings()
-            for setting in new_job.get_configuration().get_all_settings():
-                out_url_params, out_command_line_args, out_device_profile_cvars, out_exec_cmds = setting.build_new_process_command_line_args(
-                    out_url_params,
-                    out_command_line_args,
-                    out_device_profile_cvars,
-                    out_exec_cmds,
-                )
-        out_url_params = list(out_url_params)
-        out_command_line_args = list(out_command_line_args)
-        out_device_profile_cvars = list(out_device_profile_cvars)
-        out_exec_cmds = list(out_exec_cmds)
+        # Queue's own new process executor. Graph and Basic jobs get them from
+        # their Globals nodes.
+        _, out_command_line_args, out_device_profile_cvars, out_exec_cmds, error = (
+            unreal.MoviePipelineDeadlineLibrary.get_new_process_arguments(new_job)
+        )
+        if error:
+            raise RuntimeError(f"Could not evaluate the settings of `{job.job_name}`: {error}")
 
         # Look for our Game Override setting to pull the game mode to start
         # with. We start with this game mode even on a blank map to override
@@ -650,13 +654,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         if not (new_job.is_using_graph_configuration() or utils.is_using_basic_configuration(new_job)):
             for setting in new_job.get_configuration().get_all_settings():
                 if setting.get_class() == unreal.MoviePipelineGameOverrideSetting.static_class():
-                    # Unreal Engine 5.5 deprecated game_mode_override, which is
-                    # always None since then, in favour of soft_game_mode_override.
-                    game_override_class = (
-                        setting.soft_game_mode_override
-                        if hasattr(setting, "soft_game_mode_override")
-                        else setting.game_mode_override
-                    )
+                    game_override_class = setting.soft_game_mode_override
 
         # Jobs without a game override setting, or with its game mode cleared,
         # boot into the movie pipeline game mode like Unreal's own executor.
@@ -710,45 +708,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             unreal.log_warning("No shots enabled in shot mask, not submitting.")
             return
 
-        # Each task renders Chunk Size shots, keyed by task id, i.e
-        # {"0": "shot_1,shot_2", "1": "shot_3"}. Deadline makes one task per
-        # "frame", so the chunking is done here and Deadline's is turned off.
-        chunk_size = int(job_info.get("ChunkSize", 1))
-        shots = {}
-        for index in range(0, len(shots_to_render), chunk_size):
-            shots[str(len(shots))] = ",".join(shots_to_render[index : index + chunk_size])
-
-        job_info["Frames"] = f"0-{len(shots) - 1}"
-        job_info["ChunkSize"] = "1"
-
-        # Get the current index of the ExtraInfoKeyValue pair, we will
-        # increment the index, so we do not stomp other settings
-        extra_info_key_indexs = set()
-        for key in job_info.keys():
-            if key.startswith("ExtraInfoKeyValue"):
-                _, index = key.split("ExtraInfoKeyValue")
-                extra_info_key_indexs.add(int(index))
-
-        # Get the highest number in the index list and increment the number
-        # by one
-        current_index = max(extra_info_key_indexs) + 1 if extra_info_key_indexs else 0
-
-        # Put the serialized Queue into the Job data but hidden from
-        # Deadline UI
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"serialized_pipeline={serialized_pipeline}"
-
-        # Increment the index
-        current_index += 1
-
-        # Put the shot info in the job extra info keys
-        job_info[f"ExtraInfoKeyValue{current_index}"] = f"shot_info={json.dumps(shots)}"
-        current_index += 1
-
         # The worker applies Deadline's path mapping to the output directory
         # override, so the job's own output directory is sent as one too
         output_directory = utils.get_output_directory(new_job)
         # Graph jobs set their file name format per output node
-        file_name_format = "" if utils.get_graph_config(new_job) else utils.get_file_name_format(new_job)
+        file_name_format = "" if unreal.MoviePipelineDeadlineLibrary.get_graph_config(new_job) else utils.get_file_name_format(new_job)
         try:
             pinned_output = utils.pin_output_version(new_job, output_directory, file_name_format)
         except Exception as err:
@@ -758,27 +722,18 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         if pinned:
             unreal.log(f"`{job.job_name}` renders to `{unreal.Paths.combine(list(pinned_output))}`")
         output_directory, pinned_format = pinned_output
-        if output_directory:
-            job_info[f"ExtraInfoKeyValue{current_index}"] = f"output_directory_override={output_directory}"
-            current_index += 1
-
         # A pinned file name format is sent as an override too
         format_override = pinned_format if pinned_format != file_name_format else getattr(new_job, "filename_format_override", "")
-        if format_override:
-            job_info[f"ExtraInfoKeyValue{current_index}"] = f"filename_format_override={format_override}"
-            current_index += 1
 
         # The Monitor's View Output and Explore Output work from the start.
-        # Workers update them with the files they really write.
+        # Workers of a job with one queue job update them with the files
+        # they really write.
         try:
             output_paths = utils.resolve_output_paths(new_job, output_directory, pinned_format)
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
             output_paths = []
-        for index, (directory, file_name) in enumerate(output_paths):
-            job_info[f"OutputDirectory{index}"] = directory
-            if file_name:
-                job_info[f"OutputFilename{index}"] = file_name
+        for directory, _ in output_paths:
             # The folder of a resolved version is made now, so the next
             # submission of the same output gets the version after it
             if pinned:
@@ -816,8 +771,132 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             }
         )
 
+        # With more than one frame per task, the tasks split the job's frames
+        # across workers. Otherwise each task renders one shot, and only a
+        # graph job's task sets its frames: they are set on the sequence,
+        # which a task of another job on the same worker may have changed.
+        chunk_size = int(job_info.get("ChunkSize", 1))
+        try:
+            frame_range = utils.get_frame_range(new_job)
+        except Exception as err:
+            unreal.log_warning(f"Could not get the frames of `{job.job_name}`, each task renders a whole shot: {err}")
+            frame_range = None
+        frames = None
+        if chunk_size > 1 and frame_range and frame_range[2] and frame_range[1] > frame_range[0]:
+            frames = frame_range[:2]
+            tasks = [
+                {"shots": shots_to_render, "frames": [first, min(first + chunk_size, frames[1])]}
+                for first in range(frames[0], frames[1], chunk_size)
+            ]
+        else:
+            if chunk_size > 1:
+                unreal.log_warning(f"`{job.job_name}` sets its own frame range in its graph, so each task renders a whole shot.")
+            whole = list(frame_range[:2]) if frame_range and new_job.is_using_graph_configuration() else None
+            tasks = [{"shots": [shot], "frames": whole} for shot in shots_to_render]
+        for task in tasks:
+            task.update(name=job.job_name, output_directory=output_directory, file_name_format=format_override)
+
+        # Settings that differ between queue jobs sharing a Deadline job
+        per_job = ("Name", "Comment", "Frames", "ChunkSize")
+        key = json.dumps(
+            [{name: value for name, value in job_info.items() if name not in per_job}, plugin_info], sort_keys=True
+        )
+        return {
+            "job": job,
+            "new_job": new_job,
+            "queue": new_queue,
+            "job_info": job_info,
+            "plugin_info": plugin_info,
+            "tasks": tasks,
+            "frames": frames,
+            "chunk_size": chunk_size,
+            "outputs": output_paths,
+            "key": key,
+        }
+
+    def submit_group(self, members, deadline_job, deadline_service, dependencies=()):
+        """
+        Submits queue jobs as one Deadline job, with a task for each shot or
+        range of frames of each queue job
+
+        :param list[dict] members: Queue jobs from prepare_job
+        :param deadline_job: Deadline job object
+        :param deadline_service: An instance of the deadline service object
+        :param list[str] dependencies: Deadline jobs this job waits for, on top
+            of the preset's
+        :returns: Deadline Job ID
+        :rtype: str
+        """
+        first = members[0]
+        job_info = dict(first["job_info"])
+        if len(members) > 1:
+            names = [member["job_info"]["Name"] for member in members]
+            job_info["Name"] = group_name(names)
+            unreal.log(f"`{job_info['Name']}` renders {', '.join(f'`{name}`' for name in names)}")
+
+        if dependencies:
+            job_info["JobDependencies"] = ",".join(filter(None, [job_info.get("JobDependencies", ""), *dependencies]))
+
+        # A queue of the jobs, saved to disk and loaded as text to send it
+        # with the REST API. Deadline writes it to the worker for each task.
+        new_queue = unreal.MoviePipelineQueue()
+        for member in members:
+            new_queue.duplicate_job(member["new_job"])
+        saved_at = time.time()
+        _, manifest_path = unreal.MoviePipelineEditorLibrary.save_queue_to_manifest_file(new_queue)
+        serialized_pipeline = unreal.MoviePipelineEditorLibrary.convert_manifest_file_to_string(manifest_path)
+        # Unreal doesn't say when it couldn't write the file. It then reads
+        # nothing, or the file of an earlier submission, and workers would
+        # render nothing or another job.
+        full_manifest_path = unreal.Paths.convert_relative_path_to_full(manifest_path)
+        if (
+            not serialized_pipeline
+            or not os.path.isfile(full_manifest_path)
+            or os.path.getmtime(full_manifest_path) < saved_at - 2
+        ):
+            raise RuntimeError(
+                f"Could not save `{job_info['Name']}` to `{full_manifest_path}`. Unreal's Saved folder must be writable: "
+                f"when the project is read-only, start Unreal with -UserDir=<a writable folder>."
+            )
+
+        # Each task renders a queue job's shot, or a range of its frames,
+        # keyed by task id. A job of one queue job that splits its frames
+        # gets them as Deadline frames, so the Monitor shows which frames each
+        # task renders. Other jobs number their tasks from 0.
+        tasks = [dict(task, job=index) for index, member in enumerate(members) for task in member["tasks"]]
+        if len(members) == 1 and first["frames"]:
+            job_info["Frames"] = f"{first['frames'][0]}-{first['frames'][1] - 1}"
+            job_info["ChunkSize"] = str(first["chunk_size"])
+        else:
+            job_info["Frames"] = f"0-{len(tasks) - 1}"
+            job_info["ChunkSize"] = "1"
+
+        # The serialized queue and the tasks go into the job's extra info,
+        # which the Deadline UI doesn't show, after the preset's
+        current_index = max(
+            (int(name[len("ExtraInfoKeyValue"):]) + 1 for name in job_info if name.startswith("ExtraInfoKeyValue")),
+            default=0,
+        )
+        extra_info = [
+            f"serialized_pipeline={serialized_pipeline}",
+            f"task_info={json.dumps({str(index): task for index, task in enumerate(tasks)})}",
+        ]
+        for index, value in enumerate(extra_info, current_index):
+            job_info[f"ExtraInfoKeyValue{index}"] = value
+
+        # Workers fill these task columns from task_info
+        job_info["OverrideTaskExtraInfoNames"] = "true"
+        for index, name in enumerate(TASK_EXTRA_INFO_NAMES):
+            job_info[f"TaskExtraInfoName{index}"] = name
+
+        outputs = list(OrderedDict.fromkeys(output for member in members for output in member["outputs"]))
+        for index, (directory, file_name) in enumerate(outputs):
+            job_info[f"OutputDirectory{index}"] = directory
+            if file_name:
+                job_info[f"OutputFilename{index}"] = file_name
+
         deadline_job.job_info = job_info
-        deadline_job.plugin_info = plugin_info
+        deadline_job.plugin_info = first["plugin_info"]
 
         # Submit the deadline job
         return deadline_service.submit_job(deadline_job)

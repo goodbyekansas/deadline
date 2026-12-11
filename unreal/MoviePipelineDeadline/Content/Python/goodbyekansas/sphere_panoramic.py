@@ -35,7 +35,7 @@ def dome_render_job(job):
     return stage, folder
 
 
-def stitch_dependencies(job, submitted):
+def stitch_dependencies(job, earlier):
     """
     Makes a stitch job wait for every job before it with the same tile folder
 
@@ -43,14 +43,13 @@ def stitch_dependencies(job, submitted):
     only publishes once every frame is stitched.
 
     :param job: Queued job
-    :param list[tuple] submitted: Queue jobs submitted before it, with their
-        Deadline job ids
-    :return: list of Deadline job ids
+    :param list earlier: Queue jobs before it
+    :return: list of queue jobs
     """
     dome = dome_render_job(job)
     if not dome or dome[0] != "Stitch":
         return []
-    return [job_id for other, job_id in submitted if (other_dome := dome_render_job(other)) and other_dome[1] == dome[1]]
+    return [other for other in earlier if (other_dome := dome_render_job(other)) and other_dome[1] == dome[1]]
 
 
 def tile_folder_problems(job):

@@ -103,19 +103,22 @@ Jobs that depend on other jobs
 Plugins that split a render into several Movie Render Queue jobs, such as tile
 jobs and a stitch job, can make Deadline run them in order. Add a function to
 ``remote_executor.job_dependency_hooks`` in your plugin's *init_unreal.py*.
-Render (Remote) calls it for every job before submitting it, with the queue jobs
-submitted before it in the same submission and their Deadline job ids. The ids
-it returns are added to the job's **JobDependencies**.
+Render (Remote) calls it for every job before submitting the queue, with the
+enabled queue jobs before it. The queue jobs it returns are submitted first, and
+their Deadline job ids are added to the job's **JobDependencies**. Queue jobs
+only share a Deadline job when they wait for the same jobs, which wait for them
+in turn, so the tile jobs of one stitch job can share a job while the stitch job
+gets its own.
 
 .. code-block:: python
 
     import remote_executor
 
-    def stitch_dependencies(job, submitted):
+    def stitch_dependencies(job, earlier):
         """Makes stitch jobs wait for the jobs before them."""
         if not job.job_name.endswith("stitch"):
             return []
-        return [job_id for other, job_id in submitted]
+        return earlier
 
     remote_executor.job_dependency_hooks.append(stitch_dependencies)
 
