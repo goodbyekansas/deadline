@@ -97,6 +97,36 @@ Here is a complete code snippet for creating a deadline job with job and plugin 
 Advanced
 -----------
 
+Jobs that depend on other jobs
+++++++++++++++++++++++++++++++
+
+Plugins that split a render into several Movie Render Queue jobs, such as tile
+jobs and a stitch job, can make Deadline run them in order. Add a function to
+``remote_executor.job_dependency_hooks`` in your plugin's *init_unreal.py*.
+Render (Remote) calls it for every job before submitting the queue, with the
+enabled queue jobs before it. The queue jobs it returns are submitted first, and
+their Deadline job ids are added to the job's **JobDependencies**. Queue jobs
+only share a Deadline job when they wait for the same jobs, which wait for them
+in turn, so the tile jobs of one stitch job can share a job while the stitch job
+gets its own.
+
+.. code-block:: python
+
+    import remote_executor
+
+    def stitch_dependencies(job, earlier):
+        """Makes stitch jobs wait for the jobs before them."""
+        if not job.job_name.endswith("stitch"):
+            return []
+        return earlier
+
+    remote_executor.job_dependency_hooks.append(stitch_dependencies)
+
+``remote_executor.job_check_hooks`` takes functions that get a queue job and
+return a list of problems with it, as text. They are shown with the checks
+before submitting, see :doc:`/source/examples/unreal/movie_pipeline_deadline`.
+The OWL support in *owl_jobs.py* uses both.
+
 Create a Custom Toolbar Menu Action
 +++++++++++++++++++++++++++++++++++
 

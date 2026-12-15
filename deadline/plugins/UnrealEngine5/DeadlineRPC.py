@@ -106,7 +106,7 @@ class BaseDeadlineRPCJobManager:
         Fail a render job with a message
         :param message: Failure message
         """
-        self._deadline_plugin.FailRender(message.strip("\n"))
+        self._deadline_plugin.error_handler.fail_render(message.strip("\n"))
         return True
 
     def set_status_message(self, message):

@@ -28,7 +28,7 @@ namespace UE::MoviePipelineDeadlineExecutorJob::Private
 		TObjectPtr<UDeadlineJobPreset> Preset = InPreset ? InPreset : GetDefaultJobPreset();
 		if (IsValid(Preset))
 		{
-			return InPreset->JobPresetStruct;
+			return Preset->JobPresetStruct;
 		}
 
 		UE_LOG(LogMoviePipelineDeadline, Warning, TEXT("Provided Job Preset is empty! Using the default deadline preset struct."));

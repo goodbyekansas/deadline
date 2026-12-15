@@ -16,18 +16,74 @@ Index=0
 Default=True
 Description=Not configurable
 
-[Executable]
-Type=String
-Label=Executable to test job submission
-Category=Options
-Index=1
-Default=C:\Windows\System32\cmd.exe
-Description=Unreal Executable to process the job
-
 [RPCWaitTime]
 Type=Integer
 Label=RPC Process Wait time
 Category=Options
 Index=2
 Default=300
-Description=The amount of seconds the RPC process should wait for a connection from Unreal
+Description=The amount of seconds the RPC process should wait for a connection from Unreal. This includes loading the project and compiling shaders, which take longer the first time a worker renders a project
+
+[RenderOffscreen]
+Type=boolean
+Label=Render offscreen
+Category=Options
+Index=3
+Default=True
+Description=Start Unreal with -RenderOffscreen, so it renders without opening a window. Workers without a display, or running as a service, need it. Turn it off to see Unreal's window while it renders.
+
+[UnrealUserDir]
+Type=String
+Label=Local folder for Saved and Intermediate
+Category=Options
+Index=4
+Default=~/DeadlineUnreal/{worker}/{project}
+Description=Unreal writes the project's Saved and Intermediate folders and its virtual texture cache here (-UserDir) instead of into the project, which workers often can't write to or share with other workers. {worker} is the worker name and {project} the project's name. Leave empty to write into the project.
+
+[PerforceExecutable]
+Type=String
+Label=p4 executable
+Category=Perforce
+Index=0
+Default=p4
+Description=The p4 command line client that syncs workspaces for jobs submitted from Perforce
+
+[PerforceUser]
+Type=String
+Label=Perforce user
+Category=Perforce
+Index=1
+Default=
+Description=The Perforce user workers sync as. Leave empty to use P4USER from the worker's environment. The user needs a valid login ticket on every worker.
+
+[PerforceWorkspaceName]
+Type=String
+Label=Workspace name
+Category=Perforce
+Index=2
+Default=deadline_{worker}_{source}
+Description=Name of the workspace each worker keeps per stream or depot path. {worker} is the worker name and {source} the stream or depot path.
+
+[PerforceWorkspaceRoot]
+Type=String
+Label=Workspace root
+Category=Perforce
+Index=3
+Default=~/DeadlinePerforce/{workspace}
+Description=Directory of each worker's workspace. {workspace} is the workspace name, {worker} and {source} as above. Keep it on a local drive with room for the whole stream.
+
+[PerforceSharedRoot]
+Type=String
+Label=Shared copy
+Category=Perforce
+Index=4
+Default=
+Description=Directory of a shared, already synced copy to render from instead of syncing a workspace on every worker, e.g. /mnt/projects/{source}. {source} is the stream or depot path. Leave empty to let every worker sync its own workspace.
+
+[PerforceSharedWorkspace]
+Type=String
+Label=Shared copy workspace
+Category=Perforce
+Index=5
+Default=
+Description=Name of the workspace that keeps the shared copy synced, e.g. share_{source}. Workers check its changelist and fail jobs that were submitted from another one.

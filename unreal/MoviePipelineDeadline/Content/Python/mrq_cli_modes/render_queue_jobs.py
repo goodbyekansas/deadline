@@ -69,7 +69,8 @@ def render_jobs(
 
         # Allow flushing flies to disk per shot.
         # Required for the OnIndividualShotFinishedCallback to get called.
-        output_setting.flush_disk_writes_per_shot = True
+        if output_setting:
+            output_setting.flush_disk_writes_per_shot = True
 
     if is_remote:
         setup_remote_render_jobs(

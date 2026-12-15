@@ -9,7 +9,7 @@ from getpass import getuser
 from pathlib import Path
 
 from .render_queue_jobs import render_jobs
-from .utils import movie_pipeline_queue
+from .utils import enable_shots, movie_pipeline_queue, set_frame_range
 
 
 def setup_manifest_parser(subparser):
@@ -47,7 +47,9 @@ def render_queue_manifest(
     remote_job_preset=None,
     executor_instance=None,
     output_dir_override=None,
-    output_filename_override=None
+    output_filename_override=None,
+    job_index=0,
+    frames=None
 ):
     """
     Function to execute a render using a manifest file
@@ -63,6 +65,10 @@ def render_queue_manifest(
     :param executor_instance: Movie Pipeline executor instance
     :param str output_dir_override: Movie Pipeline output directory override
     :param str output_filename_override: Movie Pipeline filename format override
+    :param int job_index: The job of the manifest to render. The manifest of
+        a Deadline job holds every queue job that its tasks render.
+    :param list frames: First frame and the frame after the last to render,
+        or None for the job's own frames
     :return: MRQ Executor
     """
     # The queue subsystem behaves like a singleton so
@@ -85,40 +91,26 @@ def render_queue_manifest(
 
         return None
 
-    # Manifest files are a per job configuration. So there should only be one
-    # job in a manifest file
+    jobs = movie_pipeline_queue.get_jobs()
+    if job_index >= len(jobs):
+        raise RuntimeError(f"The manifest has {len(jobs)} jobs, so it has no job {job_index}.")
+    render_job = jobs[job_index]
+    for job in jobs:
+        if job != render_job:
+            movie_pipeline_queue.delete_job(job)
 
-    # Todo: Make sure there are always only one job in the manifest file
-    if movie_pipeline_queue.get_jobs():
-        render_job = movie_pipeline_queue.get_jobs()[0]
-    else:
-        raise RuntimeError("There are no jobs in the queue!!")
-
-    # MRQ added the ability to enable and disable jobs. Check to see if a job
-    # is disabled and enable it.
-    # The assumption is we want to render this particular job.
-    # Note this try except block is for backwards compatibility
-    try:
-        if not render_job.enabled:
-            render_job.enabled = True
-    except AttributeError:
-        pass
+    # Render the job even when it was unchecked in the queue
+    render_job.set_is_enabled(True)
 
     # Set the author on the job
     render_job.author = user or getuser()
 
-    # If we have a shot list, iterate over the shots in the sequence
-    # and disable anything that's not in the shot list. If no shot list is
-    # provided render all the shots in the sequence
+    # Without a shot list, render all the shots in the sequence
     if shots:
-        for shot in render_job.shot_info:
-            if shot.inner_name in shots or (shot.outer_name in shots):
-                shot.enabled = True
-            else:
-                unreal.log_warning(
-                    f"Disabling shot `{shot.inner_name}` from current render job `{render_job.job_name}`"
-                )
-                shot.enabled = False
+        enable_shots(render_job, shots)
+
+    if frames:
+        set_frame_range(render_job, *frames)
 
     try:
         # Execute the render.

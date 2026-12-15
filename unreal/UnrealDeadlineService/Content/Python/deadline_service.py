@@ -362,10 +362,10 @@ class DeadlineService(metaclass=_Singleton):
                 )
 
             except DeadlineServiceError as exp:
-                logger.error(
+                self._failed_jobs.add(job_object)
+                raise DeadlineServiceError(
                     f"An error occurred submitting {job_object} to Deadline host `{self.host}`.\n\t{str(exp)}"
                 )
-                self._failed_jobs.add(job_object)
 
             else:
                 try:
@@ -379,13 +379,10 @@ class DeadlineService(metaclass=_Singleton):
 
                 job_id = response.get('_id', None)
             if not job_id:
-                logger.warning(
-                    f"No JobId was returned from the server for {job_object}. "
-                    f"The service will not be able to get job details for this job!"
-                )
-            else:
-                # Register the job with the service.
-                self._register_job(job_object, job_id)
+                raise DeadlineServiceError(f"Deadline did not accept {job_object}: {response}")
+
+            # Register the job with the service.
+            self._register_job(job_object, job_id)
 
             logger.info(f"Submitted `{job_object.job_name}` to Deadline. JobID: {job_id}")
 

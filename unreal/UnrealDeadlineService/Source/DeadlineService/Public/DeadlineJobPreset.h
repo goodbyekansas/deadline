@@ -87,6 +87,14 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", meta = (ClampMin = 0))
 	int32 MachineLimit = 0;
 
+	/**
+	 * Makes Movie Render Queue jobs that wait for each other, like the tiles of a panorama and the job that
+	 * stitches them, one Deadline job that one worker renders in order. Files they pass on to each other can
+	 * then stay on that worker's own drive, but the jobs no longer spread across workers.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options")
+	bool bRenderDependentJobsOnOneWorker = false;
+
 	/** If true, the machine names in MachineList will be avoided. todo */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", DisplayName = "Machine List Is A Deny List")
 	bool bMachineListIsADenyList = false;
@@ -114,7 +122,7 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options")
 	FString Frames = TEXT("0");
 
-	/** Specifies how many frames to render per task. */
+	/** Specifies how many frames to render per task. Movie Render Queue jobs render this many shots per task. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", meta = (ClampMin = 1))
 	int32 ChunkSize = 1;
 
@@ -196,6 +204,17 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	/** Deadline Plugin info key value pair. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Advanced Job Options")
 	TMap<FString, FString> PluginInfo;
+
+	/**
+	 * Arguments of your editor's command line that Movie Render Queue jobs don't get, like -plugin for plugins only
+	 * installed on your computer. Jobs get the whole command line of the editor that submits them. Entries are
+	 * wildcard patterns that ignore case: -plugin leaves out -plugin with any value, -plugin=*AppData* only the
+	 * plugins under AppData. By default, plugins in a user's home folder are left out, since workers don't have
+	 * them. The CommandLineArguments in Plugin Info are always kept.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Advanced Job Options")
+	TArray<FString> EditorArgumentsToLeaveOut = {
+		TEXT("-plugin=*\\Users\\*"), TEXT("-plugin=*:/Users/*"), TEXT("-plugin=/Users/*"), TEXT("-plugin=/home/*")};
 };
 
 

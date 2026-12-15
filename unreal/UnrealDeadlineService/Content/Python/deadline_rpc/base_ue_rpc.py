@@ -156,7 +156,8 @@ class BaseRPC:
         except Exception:
             trace = traceback.format_exc()
             print(trace)
-            self.proxy.fail_render(trace)
+            # The exception's own line first, which says what went wrong
+            self.proxy.fail_render(f"{trace.strip().splitlines()[-1]}\n\n{trace}")
             raise
 
         # Start a non-blocking loop that waits till its notified a task is

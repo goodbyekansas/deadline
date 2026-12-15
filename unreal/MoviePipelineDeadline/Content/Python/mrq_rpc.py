@@ -30,10 +30,15 @@ class MRQRender(BaseRPC):
         self._render_cmd = ["mrq_cli.py"]
 
         # Keep track of the task data
-        self._shot_data = None
+        self._task_data = None
+        self._report_outputs = True
         self._queue = None
         self._manifest = None
         self._sequence_data = None
+
+        # Reports the render's progress to Deadline while a job renders
+        self._progress_tick_handle = None
+        self._progress_time = 0.0
 
     def _get_queue(self):
         """
@@ -72,9 +77,9 @@ class MRQRender(BaseRPC):
             if not serialized_pipeline:
                 return
 
-            unreal.log(
-                f"Executing Serialized Pipeline: `{serialized_pipeline}`"
-            )
+            # The pipeline of a job with many queue jobs is megabytes long.
+            # Get Unreal Movie Pipeline Manifest in the Monitor saves it.
+            unreal.log(f"Executing a serialized pipeline of {len(serialized_pipeline)} characters")
 
             # create temp manifest folder
             movieRenderPipeline_dir = os.path.join(
@@ -107,19 +112,35 @@ class MRQRender(BaseRPC):
         Starts the render execution
         """
 
-        # shots are listed as a dictionary of task id -> shotnames
-        # i.e {"O": "my_new_shot"} or {"20", "shot_1,shot_2,shot_4"}
+        # task_info holds what each task renders, by task id: the index of
+        # the queue job in the serialized pipeline, its shots, its frames and
+        # its output overrides. Jobs submitted before it have shot_info, with
+        # the shots of each task, i.e {"0": "shot_1,shot_2"}, and the output
+        # overrides of the whole job.
+        if not self._task_data:
+            task_info = self.proxy.get_job_extra_info_key_value("task_info")
+            if task_info:
+                self._task_data = json.loads(task_info)
+            else:
+                self._task_data = {
+                    task: {
+                        "shots": shots.split(","),
+                        "output_directory": self.proxy.get_job_extra_info_key_value("output_directory_override"),
+                        "file_name_format": self.proxy.get_job_extra_info_key_value("filename_format_override"),
+                    }
+                    for task, shots in json.loads(self.proxy.get_job_extra_info_key_value("shot_info")).items()
+                }
+            # A job of one queue job reports the files its tasks write. In
+            # a job of many, each task would replace the files of the others.
+            self._report_outputs = len({task.get("job", 0) for task in self._task_data.values()}) == 1
 
-        # Get the task data and cache it
-        if not self._shot_data:
-            self._shot_data = json.loads(
-                self.proxy.get_job_extra_info_key_value("shot_info")
-            )
+        current_task_data = self._task_data.get(str(self.current_task_id))
+        if not current_task_data:
+            self.proxy.fail_render("There are no task data to execute!")
+            return
 
         # Get any output overrides
-        output_dir = self.proxy.get_job_extra_info_key_value(
-            "output_directory_override"
-        )
+        output_dir = current_task_data.get("output_directory")
 
         # Resolve any path mappings in the directory name. The server expects
         # a list of paths, but we only ever expect one. So wrap it in a list
@@ -129,9 +150,7 @@ class MRQRender(BaseRPC):
             output_dir = output_dir[0]
 
         # Get the filename format
-        filename_format = self.proxy.get_job_extra_info_key_value(
-            "filename_format_override"
-        )
+        filename_format = current_task_data.get("file_name_format")
 
         # Resolve any path mappings in the filename. The server expects
         # a list of paths, but we only ever expect one. So wrap it in a list
@@ -139,14 +158,7 @@ class MRQRender(BaseRPC):
             filename_format = self.proxy.check_path_mappings([filename_format])
             filename_format = filename_format[0]
 
-        # get the shots for the current task
-        current_task_data = self._shot_data.get(str(self.current_task_id), None)
-
-        if not current_task_data:
-            self.proxy.fail_render("There are no task data to execute!")
-            return
-
-        shots = current_task_data.split(",")
+        shots = current_task_data["shots"]
 
         if self._get_queue():
             return self.render_queue(
@@ -161,22 +173,30 @@ class MRQRender(BaseRPC):
                 self._get_serialized_pipeline(),
                 shots,
                 output_dir_override=output_dir if output_dir else None,
-                filename_format_override=filename_format if filename_format else None
+                filename_format_override=filename_format if filename_format else None,
+                job_index=current_task_data.get("job", 0),
+                frames=current_task_data.get("frames"),
             )
 
-        if self._get_sequence_data():
-            render_data = json.loads(self._get_sequence_data())
-            sequence = render_data.get("sequence_name")
-            level = render_data.get("level_name")
-            mrq_preset = render_data.get("mrq_preset_name")
-            return self.render_sequence(
-                sequence,
-                level,
-                mrq_preset,
-                shots,
-                output_dir_override=output_dir if output_dir else None,
-                filename_format_override=filename_format if filename_format else None
+        if not self._get_sequence_data():
+            self.proxy.fail_render(
+                "The job has nothing to render: its Extra Info has no serialized_pipeline, queue_name or "
+                "sequence_render. Submit it with Render (Remote) or Submit Movie Render Queue Asset."
             )
+            return
+
+        render_data = json.loads(self._get_sequence_data())
+        sequence = render_data.get("sequence_name")
+        level = render_data.get("level_name")
+        mrq_preset = render_data.get("mrq_preset_name")
+        return self.render_sequence(
+            sequence,
+            level,
+            mrq_preset,
+            shots,
+            output_dir_override=output_dir if output_dir else None,
+            filename_format_override=filename_format if filename_format else None
+        )
 
     def render_queue(
         self,
@@ -205,6 +225,9 @@ class MRQRender(BaseRPC):
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
         )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
+        )
 
         # Set executor finished callbacks
         executor.on_executor_finished_delegate.add_callable(
@@ -227,7 +250,9 @@ class MRQRender(BaseRPC):
         manifest_file,
         shots,
         output_dir_override=None,
-        filename_format_override=None
+        filename_format_override=None,
+        job_index=0,
+        frames=None,
     ):
         """
         Executes a render using a manifest file
@@ -236,8 +261,10 @@ class MRQRender(BaseRPC):
         :param list shots: Shots to render
         :param str output_dir_override: Movie Pipeline output directory
         :param str filename_format_override: Movie Pipeline filename format override
+        :param int job_index: The queue job of the manifest to render
+        :param list frames: First frame and the frame after the last, or None
         """
-        unreal.log(f"Rendering shots: {shots}")
+        unreal.log(f"Rendering shots {shots} of job {job_index}" + (f", frames {frames[0]} to {frames[1] - 1}" if frames else ""))
 
         # Get an executor instance
         executor = self._get_executor_instance()
@@ -247,6 +274,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -261,7 +291,9 @@ class MRQRender(BaseRPC):
             user=self.proxy.get_job_user(),
             executor_instance=executor,
             output_dir_override=output_dir_override,
-            output_filename_override=filename_format_override
+            output_filename_override=filename_format_override,
+            job_index=job_index,
+            frames=frames,
         )
 
     def render_sequence(
@@ -297,6 +329,9 @@ class MRQRender(BaseRPC):
         # Set shot finished callbacks
         executor.on_individual_shot_work_finished_delegate.add_callable(
             self._on_individual_shot_finished_callback
+        )
+        executor.on_individual_job_started_delegate.add_callable(
+            self._on_job_started_callback
         )
 
         # Set executor finished callbacks
@@ -363,97 +398,92 @@ class MRQRender(BaseRPC):
                 output_settings = shot_params.job.get_configuration().find_or_add_setting_by_class(
                     unreal.MoviePipelineOutputSetting
                 )
-
-                resolve_params = unreal.MoviePipelineFilenameResolveParams()
-
-                # Set the camera name from the shot data
-                resolve_params.camera_name_override = shot_params.shot_data[
-                    0
-                ].shot.inner_name
-
-                # set the shot name from the shot data
-                resolve_params.shot_name_override = shot_params.shot_data[
-                    0
-                ].shot.outer_name
-
-                # Get the zero padding configuration
-                resolve_params.zero_pad_frame_number_count = (
-                    output_settings.zero_pad_frame_numbers
-                )
-
-                # Update the formatting of frame numbers based on the padding.
-                # Deadline uses # (* padding) to display the file names in a job
-                resolve_params.file_name_format_overrides[
-                    "frame_number"
-                ] = "#" * int(output_settings.zero_pad_frame_numbers)
-
-                # Update the extension
-                resolve_params.file_name_format_overrides["ext"] = ext
-
-                # Set the job on the resolver
-                resolve_params.job = shot_params.job
-
-                # Set the initialization time on the resolver
-                resolve_params.initialization_time = (
-                    unreal.MoviePipelineLibrary.get_job_initialization_time(
-                        shot_params.pipeline
-                    )
-                )
-
-                # Set the shot overrides
-                resolve_params.shot_override = shot_params.shot_data[0].shot
-
-                combined_path = unreal.Paths.combine(
-                    [
+                file_patterns.update(
+                    utils.resolve_output_file(
+                        shot_params.job,
+                        shot_params.shot_data[0].shot,
+                        ext,
                         output_settings.output_directory.path,
                         output_settings.file_name_format,
-                    ]
+                        unreal.MoviePipelineLibrary.get_job_initialization_time(shot_params.pipeline),
+                    )
                 )
 
-                # Resolve the paths
-                # The returned values are a tuple with the resolved paths as the
-                # first index. Get the paths and add it to a list
-                (
-                    path,
-                    _,
-                ) = unreal.MoviePipelineLibrary.resolve_filename_format_arguments(
-                    combined_path, resolve_params
-                )
-
-                # Make sure we are getting the right type from resolved
-                # arguments
-                if isinstance(path, str):
-                    # Sanitize the paths
-                    path = os.path.normpath(path).replace("\\", "/")
-                    file_patterns.add(path)
-
-                elif isinstance(path, list):
-
-                    file_patterns.update(
-                        set(
-                            [
-                                os.path.normpath(p).replace("\\", "/")
-                                for p in path
-                            ]
-                        )
-                    )
-
-                else:
-                    raise RuntimeError(
-                        f"Expected the shot file paths to be a "
-                        f"string or list but got: {type(path)}"
-                    )
-
-        if file_patterns:
+        if file_patterns and self._report_outputs:
             unreal.log(f'Updating remote filenames: {", ".join(file_patterns)}')
 
             # Update the paths on the deadline job
             self.proxy.update_job_output_filenames(list(file_patterns))
 
+    def _on_job_started_callback(self, job):
+        """
+        Callback to execute when a job starts rendering
+
+        Movie Render Graph jobs only report finished shots when they flush
+        their files to disk after every shot, so the file names of a graph
+        job never reach Deadline. Send the output directory of a graph job
+        instead, while the job is still valid. Jobs with a Basic
+        configuration render with a graph that the plugin's C++ library
+        generates.
+
+        :param job: Movie pipeline executor job
+        """
+        if not self._progress_tick_handle:
+            self._progress_tick_handle = unreal.register_slate_post_tick_callback(self._report_progress)
+
+        graph = unreal.MoviePipelineDeadlineLibrary.get_graph_config(job)
+        if not graph or not self._report_outputs:
+            return
+
+        # Reporting the output must never fail the render
+        try:
+            directory = utils.resolve_graph_output_directory(job, graph)
+        except Exception as err:
+            unreal.log_warning(f"Could not resolve the output directory: {err}")
+            return
+
+        if directory:
+            unreal.log(f"Updating remote output directory: {directory}")
+            self.proxy.update_job_output_directories([directory])
+
+    def _report_progress(self, delta_seconds):
+        """
+        Sends the progress of the running render to Deadline every few seconds
+
+        The executor doesn't give Python its running pipeline, so this looks
+        for it among the loaded objects.
+
+        :param float delta_seconds: Time since the last tick
+        """
+        self._progress_time += delta_seconds
+        if self._progress_time < 5:
+            return
+        self._progress_time = 0.0
+        for pipeline in unreal.ObjectIterator(unreal.MoviePipelineBase):
+            if isinstance(pipeline, unreal.MovieGraphPipeline):
+                library = unreal.MovieGraphLibrary
+            elif isinstance(pipeline, unreal.MoviePipeline):
+                library = unreal.MoviePipelineLibrary
+            else:
+                continue
+            # Leaves out the class defaults and the pipelines of earlier tasks
+            if library.get_pipeline_state(pipeline) == unreal.MovieRenderPipelineState.PRODUCING_FRAMES:
+                self.proxy.set_progress(library.get_completion_percentage(pipeline) * 100)
+                return
+
+    def _stop_progress(self):
+        """
+        Stops reporting the render's progress
+        """
+        if self._progress_tick_handle:
+            unreal.unregister_slate_post_tick_callback(self._progress_tick_handle)
+            self._progress_tick_handle = None
+
     def _on_job_finished(self, executor=None, success=None):
         """
         Callback to execute on executor finished
         """
+        self._stop_progress()
         # TODO: add th ability to set the output directory for the task
         unreal.log(f"Task {self.current_task_id} complete!")
         self.task_complete = True
@@ -462,11 +492,13 @@ class MRQRender(BaseRPC):
         """
         Callback to execute on job failed
         """
-        unreal.log_error(f"Is fatal job error: {is_fatal}")
-        unreal.log_error(
-            f"An error occurred executing task `{self.current_task_id}`: \n\t{error}"
-        )
-        self.proxy.fail_render(error)
+        self._stop_progress()
+        # Logged as a warning, since Deadline fails the task on the first
+        # Python error line and would show this line instead of the error.
+        # Movie Render Queue's own error is in the log before this line.
+        message = f"Render failed: {error or 'see the Movie Render Queue errors in the log'}"
+        unreal.log_warning(message)
+        self.proxy.fail_render(message)
 
 
 if __name__ == "__main__":
