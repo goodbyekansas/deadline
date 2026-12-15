@@ -176,10 +176,12 @@ resolve differently by then.
 A ``{version}`` token in the output directory or file name format is resolved
 when you submit, the same way Unreal does when a render starts: the next version
 after the highest ``vNNN`` next to it, or the job's own version when auto
-versioning is off. Every task of the job then writes to that version, and its
-folder is created right away, so a second submission of the same output gets the
-version after it. When the path has a ``{shot_name}`` or another per-shot token
-before ``{version}``, all shots of the job get the highest of their versions.
+versioning is off. Every task of the job then writes to that version. Queue
+jobs of one submission that write next to the same versions, like the tiles of
+an OWL render, get the same version. Its folder is created right away, so a
+second submission of the same output gets the version after it. When the path
+has a ``{shot_name}`` or another per-shot token before ``{version}``, all shots
+of the job get the highest of their versions.
 Graph and Basic jobs set their file name format per output node, so only a
 ``{version}`` in their output directory is resolved when you submit.
 

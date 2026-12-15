@@ -349,6 +349,15 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
                     # A job without enabled shots. The other jobs are still submitted.
                     unreal.log_warning(f"`{job.job_name}` has no enabled shots and was not submitted")
                     skipped.append(job.job_name)
+            # The folders of resolved versions are made once every job has
+            # resolved its version, so the jobs of one submission share a
+            # version and the next submission gets the version after it
+            for member in members:
+                for directory, _ in member["outputs"] if member["pinned"] else ():
+                    try:
+                        os.makedirs(directory, exist_ok=True)
+                    except OSError as err:
+                        unreal.log_warning(f"Could not create `{directory}`: {err}")
             groups = group_jobs(members, dependencies)
 
             # Each queue job gets the Deadline id of the job it is in
@@ -733,14 +742,6 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         except Exception as err:
             unreal.log_warning(f"Could not resolve the output files of `{job.job_name}`: {err}")
             output_paths = []
-        for directory, _ in output_paths:
-            # The folder of a resolved version is made now, so the next
-            # submission of the same output gets the version after it
-            if pinned:
-                try:
-                    os.makedirs(directory, exist_ok=True)
-                except OSError as err:
-                    unreal.log_warning(f"Could not create `{directory}`: {err}")
 
         # Build the command line arguments the remote machine will use.
         # The Deadline plugin will provide the executable since it is local to
@@ -811,6 +812,7 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             "frames": frames,
             "chunk_size": chunk_size,
             "outputs": output_paths,
+            "pinned": pinned,
             "key": key,
         }
 
