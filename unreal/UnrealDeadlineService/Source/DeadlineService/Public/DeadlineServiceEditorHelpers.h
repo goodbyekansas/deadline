@@ -65,10 +65,11 @@ class DEADLINESERVICE_API UDeadlineServiceEditorHelpers : public UBlueprintFunct
 			{
 				ReturnValue.Add(PropertyName.ToString(), JobPresetStruct.PostTaskScript.FilePath);
 			}
-			else if (PropertyName.IsEqual("MachineList") || PropertyName.IsEqual("PluginInfo") || PropertyName.IsEqual("EditorArgumentsToLeaveOut"))
+			else if (PropertyName.IsEqual("MachineList") || PropertyName.IsEqual("PluginInfo") || PropertyName.IsEqual("EditorArgumentsToLeaveOut")
+				|| PropertyName.IsEqual("bRenderDependentJobsOnOneWorker"))
 			{
-				// MachineList is handled above, PluginInfo is handled in a separate function and
-				// EditorArgumentsToLeaveOut is only for the submitter
+				// MachineList is handled above, PluginInfo is handled in a separate function.
+				// EditorArgumentsToLeaveOut and bRenderDependentJobsOnOneWorker are only for the submitter
 				continue;
 			}
 			else if (const FMapProperty* MapProperty = CastField<FMapProperty>(Property))

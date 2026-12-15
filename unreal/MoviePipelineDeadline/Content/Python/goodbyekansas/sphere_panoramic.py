@@ -60,7 +60,7 @@ def tile_folder_problems(job):
     :return: list of str
     """
     dome = dome_render_job(job)
-    if not dome:
+    if not dome or remote_executor.renders_on_one_worker(job):
         return []
     folder = dome[1]
     problem = remote_executor.output_directory_problem(folder)
@@ -71,7 +71,8 @@ def tile_folder_problems(job):
         return []
     return [
         f"the dome tile folder `{folder}` {problem} Set Tile Folder on the Dome Latlong "
-        "Panoramic node to a shared folder and prepare the jobs again."
+        "Panoramic node to a shared folder and prepare the jobs again, or turn on Render Dependent Jobs On One "
+        "Worker in the Deadline job preset."
     ]
 
 

@@ -122,7 +122,9 @@ def group_jobs(members, dependencies):
     line are the same and they wait for the same jobs, which wait for them
     in turn. A worker then starts Unreal once for every task of theirs it
     renders, like the tiles of one range of a panorama, whose stitch job
-    waits for all of them.
+    waits for all of them. With Render Dependent Jobs On One Worker, jobs
+    with the same settings that wait for each other share a Deadline job
+    too, like those tiles and their stitch job.
 
     :param list[dict] members: Queue jobs from prepare_job, with their
         `index` in the queue
@@ -133,15 +135,56 @@ def group_jobs(members, dependencies):
     for index, waits_for in enumerate(dependencies):
         for other in waits_for:
             dependents.setdefault(other, set()).add(index)
+    one_worker_groups = []
+    for member in members:
+        if not member.get("one_worker"):
+            continue
+        linked = [
+            group for group in one_worker_groups
+            if group[0]["key"] == member["key"] and any(other["index"] in dependencies[member["index"]] for other in group)
+        ]
+        one_worker_groups = [group for group in one_worker_groups if not any(group is other for other in linked)]
+        one_worker_groups.append(sorted([other for group in linked for other in group] + [member], key=lambda other: other["index"]))
+    # Jobs that wait for no other job with the same settings, and that no
+    # such job waits for, are grouped like the others
+    one_worker_groups = [group for group in one_worker_groups if len(group) > 1]
+    on_one_worker = {member["index"] for group in one_worker_groups for member in group}
+
     groups = OrderedDict()
     for member in members:
         index = member["index"]
+        if index in on_one_worker:
+            continue
         key = (member["key"], tuple(sorted(dependencies[index])), tuple(sorted(dependents.get(index, ()))))
         chunks = groups.setdefault(key, [[]])
         if len(chunks[-1]) == MAX_QUEUE_JOBS_PER_DEADLINE_JOB:
             chunks.append([])
         chunks[-1].append(member)
-    return sorted((group for chunks in groups.values() for group in chunks), key=lambda group: group[0]["index"])
+    return sorted(
+        [group for chunks in groups.values() for group in chunks] + one_worker_groups, key=lambda group: group[0]["index"]
+    )
+
+
+def renders_on_one_worker(job):
+    """
+    Says whether a queue job renders on one worker with the jobs it waits
+    for and the jobs that wait for it, so files they pass on to each other
+    can stay on that worker
+
+    :param job: Queued job
+    :return: bool
+    """
+    if hasattr(job, "get_deadline_job_preset_struct_with_overrides"):
+        preset_struct = job.get_deadline_job_preset_struct_with_overrides()
+    else:
+        job_preset = (
+            utils.remote_job_settings.get(job.get_path_name(), ("", None))[1]
+            or unreal.get_default_object(unreal.MoviePipelineDeadlineSettings).default_job_preset
+            or unreal.get_default_object(unreal.DeadlineJobPreset)
+        )
+        preset_struct = job_preset.job_preset_struct
+    # Plugin binaries from before the setting don't have it
+    return bool(getattr(preset_struct, "render_dependent_jobs_on_one_worker", False))
 
 
 def group_name(names):
@@ -365,12 +408,22 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             for group in groups:
                 job = group[0]["job"]
                 unreal.log(f"Submitting Job `{job.job_name}` to Deadline...")
-                waits_for = sorted(dependencies[group[0]["index"]] & set(job_ids))
+                indexes = {member["index"] for member in group}
+                waits_for = sorted(set().union(*(dependencies[index] for index in indexes)) - indexes)
+                # Jobs that wait for each other in one Deadline job
+                one_worker = any(dependencies[index] & indexes for index in indexes)
+                if group[0].get("one_worker") and waits_for:
+                    unreal.log_warning(
+                        f"`{job.job_name}` waits for {', '.join(f'`{jobs[index].job_name}`' for index in waits_for)}, "
+                        f"which have other Deadline settings, so they render on other workers."
+                    )
+                waits_for = [index for index in waits_for if index in job_ids]
                 deadline_job_id = self.submit_group(
                     group,
                     DeadlineJob(project_job_info, project_plugin_info),
                     deadline_service,
                     dependencies=list(OrderedDict.fromkeys(job_ids[index] for index in waits_for)),
+                    one_worker=one_worker,
                 )
                 unreal.log(f"Deadline JobId: {deadline_job_id}")
                 self.job_ids.append(deadline_job_id)
@@ -799,8 +852,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
 
         # Settings that differ between queue jobs sharing a Deadline job
         per_job = ("Name", "Comment", "Frames", "ChunkSize")
+        # Plugin binaries from before the setting don't have it
+        one_worker = bool(getattr(preset_struct, "render_dependent_jobs_on_one_worker", False))
         key = json.dumps(
-            [{name: value for name, value in job_info.items() if name not in per_job}, plugin_info], sort_keys=True
+            [{name: value for name, value in job_info.items() if name not in per_job}, plugin_info, one_worker],
+            sort_keys=True,
         )
         return {
             "job": job,
@@ -813,10 +869,11 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             "chunk_size": chunk_size,
             "outputs": output_paths,
             "pinned": pinned,
+            "one_worker": one_worker,
             "key": key,
         }
 
-    def submit_group(self, members, deadline_job, deadline_service, dependencies=()):
+    def submit_group(self, members, deadline_job, deadline_service, dependencies=(), one_worker=False):
         """
         Submits queue jobs as one Deadline job, with a task for each shot or
         range of frames of each queue job
@@ -826,6 +883,8 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
         :param deadline_service: An instance of the deadline service object
         :param list[str] dependencies: Deadline jobs this job waits for, on top
             of the preset's
+        :param bool one_worker: Whether the queue jobs wait for each other,
+            which one worker then renders in order
         :returns: Deadline Job ID
         :rtype: str
         """
@@ -835,6 +894,12 @@ class MoviePipelineDeadlineRemoteExecutor(unreal.MoviePipelineExecutorBase):
             names = [member["job_info"]["Name"] for member in members]
             job_info["Name"] = group_name(names)
             unreal.log(f"`{job_info['Name']}` renders {', '.join(f'`{name}`' for name in names)}")
+
+        # One worker renders the tasks in the order of the queue, so the jobs
+        # that wait for others come after them
+        if one_worker:
+            job_info["MachineLimit"] = "1"
+            job_info["Sequential"] = "true"
 
         if dependencies:
             job_info["JobDependencies"] = ",".join(filter(None, [job_info.get("JobDependencies", ""), *dependencies]))

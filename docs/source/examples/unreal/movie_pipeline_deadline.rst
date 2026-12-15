@@ -150,6 +150,15 @@ jobs share one Deadline job. Workers report each
 task's progress to Deadline, and the job's output folder can be opened from the
 Monitor.
 
+With **Render Dependent Jobs On One Worker** in the Deadline job preset, jobs
+with the same settings that wait for each other also share one Deadline job,
+like the tiles of a panorama and the job that stitches them. The jobs that wait
+come last, and one worker renders the tasks in order (**Machine Limit** 1 and
+**Sequential**). Files the jobs pass on to each other, like the tiles, can then
+stay on that worker's own drive. Each range of frames still renders on its own
+worker, but its tiles no longer spread over several workers, so a range takes
+as long as all its tiles together. The setting is off by default.
+
 The first worker that starts a job fills the Extra Info columns of its tasks
 with what each task renders. Show them from the menu of the task list's column
 headers:
@@ -309,7 +318,8 @@ submit anyway when it finds one of these mistakes:
   so changes you didn't save in the save dialog are not rendered.
 - **The pool or group doesn't exist.** A job with an unknown pool or group never
   starts.
-- **OWL's intermediate folder isn't shared.** See `OWL 360 renders`_.
+- **OWL's intermediate folder isn't shared**, unless the tiles render on one
+  worker with their stitch job. See `OWL 360 renders`_.
 
 These checks can't see whether the farm has your files: submit them to Perforce
 or let the submitter shelve them, see `Submitting from Perforce`_, or copy them
@@ -329,7 +339,10 @@ plugin, run the **WaitForEarlierJobsInBatch** job script on it.
 
 The tile jobs and the stitch job can run on different workers, so set OWL's
 **Intermediate Output Directory** to a network share. The checks above warn
-when it is in the project, relative or on a drive of your own computer.
+when it is in the project, relative or on a drive of your own computer. To keep
+the intermediates on the workers' own drives instead, turn on **Render Dependent
+Jobs On One Worker** in the Deadline job preset: the tiles and the stitch job of
+each range then render on one worker, see `Render (Remote)`_.
 
 Good habits
 ~~~~~~~~~~~

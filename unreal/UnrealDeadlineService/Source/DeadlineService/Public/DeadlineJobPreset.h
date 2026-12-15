@@ -87,6 +87,14 @@ struct DEADLINESERVICE_API FDeadlineJobPresetStruct
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", meta = (ClampMin = 0))
 	int32 MachineLimit = 0;
 
+	/**
+	 * Makes Movie Render Queue jobs that wait for each other, like the tiles of a panorama and the job that
+	 * stitches them, one Deadline job that one worker renders in order. Files they pass on to each other can
+	 * then stay on that worker's own drive, but the jobs no longer spread across workers.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options")
+	bool bRenderDependentJobsOnOneWorker = false;
+
 	/** If true, the machine names in MachineList will be avoided. todo */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Job Options", DisplayName = "Machine List Is A Deny List")
 	bool bMachineListIsADenyList = false;

@@ -65,7 +65,7 @@ def intermediate_folder_problems(job):
     :return: list of str
     """
     owl = owl_job(job)
-    if not owl:
+    if not owl or remote_executor.renders_on_one_worker(job):
         return []
     folder = owl[1][0]
     problem = remote_executor.output_directory_problem(folder)
@@ -73,7 +73,8 @@ def intermediate_folder_problems(job):
         return []
     return [
         f"the OWL intermediate output directory `{folder}` {problem} The stitch job "
-        "may run on another worker, so set it to a shared folder."
+        "may run on another worker, so set it to a shared folder or turn on Render Dependent Jobs On One Worker in "
+        "the Deadline job preset."
     ]
 
 
